@@ -9,8 +9,10 @@
 #include <vector>
 
 #include "au_ring.h"
+#include "auto_walls.h"
 #include "lat_window.h"
 #include "mabur/nack_tracker.h"
+#include "mabur/ota_mav.h"
 #include "mabur/rc_proto.h"
 #include "mav_tunnel.h"
 #include "op_point.h"
@@ -219,9 +221,23 @@ struct StatsCalIn {
   bool present = false;
   std::string state;           // CalSession state name, as `maburcal status` prints it
   uint32_t sweep_k = 0, sweep_n = 0;  // 1-based running sweep, the run's total
-  std::string kind;            // "power" | "capacity" | "verify"
+  std::string kind;            // "wall" | "capacity"
   uint8_t bw = 20;
   uint32_t cell_i = 0, cell_n = 0;
+};
+
+// The automatic wall run (AutoWalls), exported as link.walls once a run has
+// started: the entry being asked while one runs, the last ended run's tally
+// after. Filled by walls_sideport() (cal_wiring.h).
+struct StatsWallsIn {
+  bool present = false;      // an automatic run is active or one has ended
+  bool running = false;
+  uint32_t run = 0;          // ended runs, plus one while running
+  uint32_t k = 0, n = 0;     // running: the entry being asked, 1-based, of how many
+  uint8_t ch = 0, bw = 0;    // running: that entry
+  bool measuring = false;    // running: the drone accepted it (session state Sweep or AwaitDone)
+  uint32_t needed = 0, held = 0, measured = 0;        // the last ended run
+  std::vector<AutoWallsResult::Failed> failed;        // the last ended run
 };
 
 // One row of ParamHost's table mirror (link.vtx.rows[]), straight off
@@ -373,9 +389,13 @@ struct StatsInput {
   StatsRefreshIn refresh;
   StatsMavIn mav;
   StatsCalIn cal;
+  StatsWallsIn walls;
   StatsVtxIn vtx;
   bool in_session = false;  // VrxState::SESSION
   bool key_mismatch = false;   // VrxState::KEY_MISMATCH
+  bool version_mismatch = false;   // VrxState::VERSION_MISMATCH
+  std::optional<uint8_t> drone_rc_version;   // the verified ack's version; null before one
+  std::optional<mabur::ota::Ident> drone_ident;   // the drone's IDENT answer; null until one
   std::string key_fp;          // mabur::key_fingerprint(cfg.link.key)
   int tx_card = 0;
   OpPoint op;

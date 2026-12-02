@@ -8,8 +8,10 @@
 #include <optional>
 #include <utility>
 
+#include "auto_walls.h"  // chip_self_measures
 #include "mabur/camera_modes.h"
 #include "mabur/config_params.h"
+#include "mabur/rc_proto.h"
 
 namespace maburplay {
 
@@ -948,15 +950,60 @@ MenuNode airtime_row(const Deps& d) {
 MenuNode ldpc_row(const Deps& d) {
   MenuNode n = drone_bool(d, "link.ldpc", "LDPC coding", "RADIO_LDPC");
   n.advanced = true;
-  // The drone's own calibration keeps a wall-margin note tied to LDPC; a
-  // row that just turned it off (or on) keeps showing it rather than
-  // fading like a plain "✓ saved".
+  // An accepted set the drone follows with a warning STATUSTEXT, if it
+  // sends one, keeps showing it rather than fading like a plain "✓ saved".
   n.warn_after_ok = [d] {
     const VtxRow* r = d->snap ? vtx_row(*d->snap, "RADIO_LDPC") : nullptr;
     if (r && r->st == "accepted" && !r->status.empty()) return r->status;
     return std::string();
   };
   n.help = text("LDPC coding on every frame; turn off only for a ground card that cannot decode it.");
+  return n;
+}
+
+// The entries the last automatic run could not measure, "64 (40 MHz), 144 (40 MHz)";
+// "" when there is no such run or it missed nothing.
+std::string unmeasured_entries(const Deps& d) {
+  if (!d->snap || !d->snap->walls) return std::string();
+  std::string out;
+  for (const WallsFailed& f : d->snap->walls->failed) {
+    if (!out.empty()) out += ", ";
+    out += std::to_string(f.ch) + " (" + std::to_string(f.bw) + " MHz)";
+  }
+  return out;
+}
+
+// The drone's IDENT chip when it is known and cannot measure its walls; "" otherwise.
+std::string unmeasuring_chip(const Deps& d) {
+  if (!d->snap || !d->snap->drone_ident || d->snap->drone_ident->chip.empty()) return std::string();
+  const std::string& chip = d->snap->drone_ident->chip;
+  return maburgs::chip_self_measures(chip) ? std::string() : chip;
+}
+
+MenuNode tx_power_row(const Deps& d) {
+  MenuNode n = drone_choice(d, "link.txpower", "TX power", "RADIO_PWR_MODE");
+  n.choices = [d] {
+    return std::vector<Choice>{{"none", "Default", "", true},
+                               {"offset", "Measured", "", unmeasuring_chip(d).empty()}};
+  };
+  n.confirm = [](const std::string& v) {
+    return v == "offset"
+               ? std::string("The drone measures its TX power now: video pauses a few seconds per "
+                             "channel. Do this on the ground.")
+               : std::string();
+  };
+  n.warn = [d] { return unmeasured_entries(d).empty() ? std::string() : std::string("⚠"); };
+  n.help = [d] {
+    const std::string chip = unmeasuring_chip(d);
+    if (!chip.empty())
+      return "This drone's radio (" + chip + ") cannot measure its TX power: it flies the "
+             "chip's own power table.";
+    const std::string miss = unmeasured_entries(d);
+    if (miss.empty())
+      return std::string("Default flies the radio chip's own power table; Measured uses the "
+                         "power the drone measured for each channel.");
+    return "Not measured on " + miss + ": the chip's own power table applies there.";
+  };
   return n;
 }
 
@@ -1036,6 +1083,40 @@ std::vector<Choice> rec_size_choices(const Deps& d) {
 }
 
 std::vector<MenuNode> rec_rows(const Deps& d) {
+  // Record on arm acts at once (the player reads it every iteration), so
+  // neither row says "at next recording".
+  MenuNode arm = choice_row("rec.arm", "Record on arm", Owner::kPlayer, "dvr.record_on_arm");
+  arm.choices = on_off;
+  arm.current = [d] { return bool_text(d->cfg->dvr.record_on_arm); };
+  arm.help = text("Starts recording when the drone arms.");
+  // On, with a live link, but the drone sends no arm state (an older drone
+  // build, its msp.enable off, an FC that does not answer MSP_STATUS): the
+  // feature would never fire.
+  arm.warn = [d] {
+    const bool live = d->snap && !(d->snap_stale && d->snap_stale()) && d->snap->drone_tlm_age_ms &&
+                      *d->snap->drone_tlm_age_ms <= 2000;
+    return d->cfg->dvr.record_on_arm && live && !d->snap->armed ? std::string("No arm state from drone")
+                                                                : std::string();
+  };
+
+  MenuNode arm_stop = choice_row("rec.arm.stop", "  Stop after disarm", Owner::kPlayer, "dvr.disarm_stop_s");
+  arm_stop.visible = [d] { return d->cfg->dvr.record_on_arm; };
+  arm_stop.choices = [d] {
+    std::vector<Choice> cs{{"0", "At once", "", true},
+                           {"5", "5 s", "", true},
+                           {"10", "10 s", "", true},
+                           {"30", "30 s", "", true}};
+    // A hand-edited value off the list goes first, so the row never reads
+    // as a choice the file does not hold.
+    const std::string cur = std::to_string(d->cfg->dvr.disarm_stop_s);
+    bool listed = false;
+    for (const Choice& c : cs) listed = listed || c.value == cur;
+    if (!listed) cs.insert(cs.begin(), {cur, cur + " s", "", true});
+    return cs;
+  };
+  arm_stop.current = [d] { return std::to_string(d->cfg->dvr.disarm_stop_s); };
+  arm_stop.help = text("How long after disarm the recording stops. Re-arming in time keeps one file.");
+
   MenuNode target = choice_row("rec.target", "REC records to", Owner::kPlayer, "dvr.target", quoted);
   target.choices = [] {
     return std::vector<Choice>{{"gs", "GS", "", true}, {"vtx", "VTX SD card", "", true}, {"both", "Both", "", true}};
@@ -1132,7 +1213,7 @@ std::vector<MenuNode> rec_rows(const Deps& d) {
   vtx_size.confirm = [](const std::string&) { return std::string(kPause); };
   vtx_size.help = text("Onboard recording resolution, same aspect ratio as the camera's.");
 
-  return {target, mode, bitrate, every, size, vtx_enable, vtx_bitrate, vtx_fps, vtx_size};
+  return {arm, arm_stop, target, mode, bitrate, every, size, vtx_enable, vtx_bitrate, vtx_fps, vtx_size};
 }
 
 // --- OSD ---------------------------------------------------------------
@@ -1269,6 +1350,131 @@ std::vector<MenuNode> sys_rows(const Deps& d) {
   return {adv, size, debug};
 }
 
+// --- Firmware ----------------------------------------------------------
+
+// One subgroup per device: the GS now, the drone's own updates beside it later.
+// The newer version `gs-upgrade notify` found, or "".
+std::string update_of(const Deps& d) { return d->update_available ? d->update_available() : std::string(); }
+
+// Marks a row amber "update" while one is available; `otherwise` keeps the
+// row's own warning (null = none).
+std::function<std::string()> update_warn(const Deps& d, std::function<std::string()> otherwise = nullptr) {
+  return [d, otherwise] {
+    if (!update_of(d).empty()) return std::string("update");
+    return otherwise ? otherwise() : std::string();
+  };
+}
+
+MenuNode gs_firmware_group(const Deps& d) {
+  auto version_text = [d] { return d->gs_version.empty() ? std::string("unknown") : d->gs_version; };
+  MenuNode version;
+  version.id = "fw.gs.version";
+  version.label = "Version";
+  version.kind = NodeKind::kInfo;
+  version.value_text = version_text;
+
+  // "Checking…" while a find or check runs, else the row's own note.
+  auto checking_or = [d](std::string note) {
+    return [d, note] { return d->upgrade_busy && d->upgrade_busy() ? std::string("Checking…") : note; };
+  };
+  MenuNode file;
+  file.id = "fw.gs.file";
+  file.label = "Update from file";
+  file.kind = NodeKind::kAction;
+  file.value_text = checking_or("");
+  file.action = [d] {
+    if (d->upgrade_file) d->upgrade_file();
+    return std::vector<SetStep>{};
+  };
+  file.help = text("Installs a package from the SD card or DVR partition. Shows what's in it first.");
+
+  // A group rather than a choice: the model ignores picking a choice's
+  // current value.
+  auto online_action = [d](const char* channel) {
+    return [d, channel] {
+      if (d->upgrade_online) d->upgrade_online(channel);
+      return std::vector<SetStep>{};
+    };
+  };
+  // notify follows snapshot on a snapshot build and stable otherwise.
+  const bool on_snapshot = d->gs_version.rfind("snapshot-", 0) == 0;
+  // The marked channel's row reads the new version instead of its own note.
+  auto note_or_update = [d, checking_or](std::string note, bool marked) {
+    return [d, marked, plain = checking_or(note)] {
+      const std::string up = update_of(d);
+      if (marked && !up.empty() && !(d->upgrade_busy && d->upgrade_busy())) return up;
+      return plain();
+    };
+  };
+  MenuNode online = group("fw.gs.online", "Check online",
+                          "Needs the GS on a network (wifi.toml client mode).",
+                          [d, online_action, note_or_update, on_snapshot] {
+    MenuNode stable;
+    stable.id = "fw.gs.stable";
+    stable.label = "Stable";
+    stable.kind = NodeKind::kAction;
+    stable.value_text = note_or_update("releases", !on_snapshot);
+    if (!on_snapshot) stable.warn = update_warn(d);
+    stable.action = online_action("stable");
+    MenuNode snap;
+    snap.id = "fw.gs.snapshot";
+    snap.label = "Snapshot";
+    snap.kind = NodeKind::kAction;
+    snap.value_text = note_or_update("", on_snapshot);
+    auto untested = [] { return std::string("latest master build, untested"); };
+    snap.warn = on_snapshot ? update_warn(d, untested) : untested;
+    snap.action = online_action("snapshot");
+    return std::vector<MenuNode>{stable, snap};
+  });
+  MenuNode gs = group("fw.gs", "Ground station", "This GS's image, and updating it.",
+                      [version, file, online] { return std::vector<MenuNode>{version, file, online}; });
+  gs.group_value = [d, version_text] {
+    const std::string up = update_of(d);
+    return up.empty() ? version_text() : version_text() + " → " + up;
+  };
+  gs.warn = update_warn(d);
+  return gs;
+}
+
+MenuNode drone_firmware_group(const Deps& d) {
+  auto snap_of = [d]() -> const GsSnapshot* {
+    return d->snap_stale && d->snap_stale() ? nullptr : d->snap;
+  };
+  auto ident = [snap_of]() -> const DroneIdentSnap* {
+    const GsSnapshot* s = snap_of();
+    return s && s->drone_ident ? &*s->drone_ident : nullptr;
+  };
+  MenuNode version;
+  version.id = "fw.drone.version";
+  version.label = "Version";
+  version.kind = NodeKind::kInfo;
+  version.value_text = [ident] {
+    const DroneIdentSnap* i = ident();
+    if (!i) return std::string("—");
+    return i->version + "  " + i->board + (i->chip.empty() ? "" : " · " + i->chip);
+  };
+  MenuNode online;
+  online.id = "fw.drone.online";
+  online.label = "Check online";
+  online.kind = NodeKind::kAction;
+  online.value_text = [d] { return d->upgrade_busy && d->upgrade_busy() ? std::string("Checking…") : std::string(); };
+  online.action = [d] {
+    if (d->upgrade_drone) d->upgrade_drone();
+    return std::vector<SetStep>{};
+  };
+  MenuNode drone = group("fw.drone", "Drone", "The drone's maburd, and updating it over the radio.",
+                         [version, online] { return std::vector<MenuNode>{version, online}; });
+  drone.group_value = [ident] {
+    const DroneIdentSnap* i = ident();
+    return i ? i->version : std::string("—");
+  };
+  drone.warn = [d] {
+    return drone_needs_update(d->snap, d->snap_stale && d->snap_stale()) ? std::string("needs update")
+                                                                         : std::string();
+  };
+  return drone;
+}
+
 // --- Unread GS values ----------------------------------------------------
 
 // A GS row reads "—" until maburgs' first `get` lands: until then the view
@@ -1309,6 +1515,18 @@ std::vector<MenuNode> guarded(const Deps& d, std::vector<MenuNode> rows) {
 
 }  // namespace
 
+std::string drone_block_text(const GsSnapshot* snap, bool stale) {
+  if (!snap || stale) return "No drone found";
+  if (snap->drone_ident) return std::string();
+  if (snap->version_mismatch) return "Drone can't be updated over the air — flash the full image";
+  return "No drone found";
+}
+
+bool drone_needs_update(const GsSnapshot* snap, bool stale) {
+  return snap && !stale && snap->version_mismatch && snap->drone_rc_version &&
+         *snap->drone_rc_version < mabur::rc::RC_VERSION;
+}
+
 std::string drone_header(const GsSnapshot* snap, bool stale) {
   if (!snap || stale || !snap->vtx) return std::string();
   const VtxState& vtx = *snap->vtx;
@@ -1347,12 +1565,22 @@ std::vector<MenuNode> build_menu_tree(const MenuTreeDeps& deps) {
               rows.push_back(bitrate_row(d));
               rows.push_back(airtime_row(d));
               rows.push_back(ldpc_row(d));
+              rows.push_back(tx_power_row(d));
               return rows;
             }),
       group("rec", "Recording", "What REC records, and where.", [d] { return rec_rows(d); }),
       group("osd", "OSD", "What is drawn over the video.", [d] { return osd_rows(d); }),
       group("power", "Power & FC", "The drone's power saving and its flight-controller link.",
             [d] { return power_rows(d); }),
+      [&] {
+        MenuNode fw = group("fw", "Firmware", "What runs on the GS and the drone, and updating them.",
+                            [d] { return std::vector<MenuNode>{gs_firmware_group(d), drone_firmware_group(d)}; });
+        fw.warn = update_warn(d, [d] {
+          return drone_needs_update(d->snap, d->snap_stale && d->snap_stale()) ? std::string("update")
+                                                                               : std::string();
+        });
+        return fw;
+      }(),
       group("sys", "System", "GS housekeeping.", [d] { return sys_rows(d); }),
   });
 }

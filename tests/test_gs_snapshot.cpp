@@ -488,6 +488,44 @@ TEST(key_mismatch_parses_from_link_state) {
   CHECK(!s.key_mismatch);
 }
 
+TEST(version_mismatch_parses_from_link_state) {
+  GsSnapshot s;
+  REQUIRE(parse(R"({"link": {"channel": 136, "state": "version_mismatch"}})", &s));
+  CHECK(s.version_mismatch);
+  CHECK(!s.key_mismatch);
+  REQUIRE(parse(R"({"link": {"channel": 136, "state": "session"}})", &s));
+  CHECK(!s.version_mismatch);
+}
+
+TEST(snapshot_parses_drone_ident) {
+  GsSnapshot s;
+  REQUIRE(parse(R"({"link": {"drone_ident": {"version": "v0.4.0", "board": "board-x", "chip": "8812eu"}}})", &s));
+  REQUIRE(s.drone_ident.has_value());
+  CHECK(s.drone_ident->version == "v0.4.0");
+  CHECK(s.drone_ident->board == "board-x");
+  CHECK(s.drone_ident->chip == "8812eu");
+}
+
+TEST(snapshot_drone_ident_null) {
+  GsSnapshot s;
+  REQUIRE(parse(R"({"link": {"drone_ident": null}})", &s));
+  CHECK(!s.drone_ident);
+  REQUIRE(parse(R"({"link": {}})", &s));
+  CHECK(!s.drone_ident);
+  REQUIRE(parse(R"({"link": {"drone_ident": "x"}})", &s));
+  CHECK(!s.drone_ident);
+  REQUIRE(parse(R"({"link": {"drone_ident": {"version": 4}}})", &s));
+  CHECK(!s.drone_ident);
+}
+
+TEST(snapshot_parses_drone_rc_version) {
+  GsSnapshot s;
+  REQUIRE(parse(R"({"link": {"state": "version_mismatch", "drone_rc_version": 18}})", &s));
+  CHECK(s.drone_rc_version == std::optional<int>(18));
+  REQUIRE(parse(R"({"link": {"drone_rc_version": null}})", &s));
+  CHECK(!s.drone_rc_version);
+}
+
 // scan.pinned (the operator's pin, docs/channel-select.md) and
 // link.state == "session" (the drone is linked): both false when the block
 // or the key is absent or mistyped.
@@ -564,6 +602,24 @@ TEST(hopped_keys_on_scan_pick_not_home) {
   REQUIRE(parse(R"({"link": {"channel": 40}, "scan": {"pick": 40},
                     "hop": {"target": 144}})", &s));
   CHECK(!s.hopped);
+}
+
+TEST(drone_armed_parses_and_defaults_unknown) {
+  GsSnapshot s;
+  REQUIRE(parse(R"({"link": {"channel": 136}, "drone": {"armed": true}})", &s));
+  REQUIRE(s.armed.has_value());
+  CHECK(*s.armed);
+  REQUIRE(parse(R"({"link": {"channel": 136}, "drone": {"armed": false}})", &s));
+  REQUIRE(s.armed.has_value());
+  CHECK(!*s.armed);
+  REQUIRE(parse(R"({"link": {"channel": 136}, "drone": {"armed": null}})", &s));
+  CHECK(!s.armed.has_value());
+  REQUIRE(parse(R"({"link": {"channel": 136}, "drone": {}})", &s));
+  CHECK(!s.armed.has_value());
+  REQUIRE(parse(R"({"link": {"channel": 136}, "drone": null})", &s));
+  CHECK(!s.armed.has_value());
+  REQUIRE(parse(R"({"link": {"channel": 136}, "drone": {"armed": "yes"}})", &s));
+  CHECK(!s.armed.has_value());
 }
 
 TEST(drone_low_power_parses_and_defaults_false) {
@@ -795,6 +851,32 @@ TEST(scan_member_with_bad_ch_is_skipped) {
   REQUIRE(s.scan_members.size() == 1);
   CHECK(s.scan_members[0].ch == 40);
   CHECK(s.scan_members[0].src == "op");
+}
+
+// link.walls (the automatic TX-power run): every key parses; a document
+// without the block leaves `walls` empty.
+TEST(parses_link_walls) {
+  GsSnapshot s;
+  REQUIRE(parse(R"({"link": {"walls": {"running": true, "run": 2, "k": 6, "n": 8,
+      "ch": 64, "bw": 40, "measuring": true, "needed": 8, "held": 7, "measured": 0,
+      "failed": [{"ch": 112, "bw": 40, "why": "disturbed"}]}}})",
+                &s));
+  REQUIRE(s.walls.has_value());
+  CHECK(s.walls->running);
+  CHECK(s.walls->measuring);
+  CHECK(s.walls->run == 2);
+  CHECK(s.walls->k == 6);
+  CHECK(s.walls->n == 8);
+  CHECK(s.walls->ch == 64);
+  CHECK(s.walls->bw == 40);
+  CHECK(s.walls->needed == 8);
+  CHECK(s.walls->held == 7);
+  CHECK(s.walls->measured == 0);
+  REQUIRE(s.walls->failed.size() == 1);
+  CHECK(s.walls->failed[0].ch == 112);
+  CHECK(s.walls->failed[0].why == "disturbed");
+  REQUIRE(parse(R"({"link": {"channel": 149}})", &s));
+  CHECK(!s.walls.has_value());
 }
 
 TEST(vtx_terminal_names) {

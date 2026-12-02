@@ -341,6 +341,12 @@ What the status overlay shows (`statusText()`, `web/ui/src/lib/view.js`):
   ends` — GS mode, the drone answers our DISCs with key_mismatch (our key
   differs from its key; `VrxState::KEY_MISMATCH`); the header tag reads
   `Key mismatch`. See [`docs/link-pairing.md`](https://github.com/gilankpam/mabur/blob/master/docs/link-pairing.md).
+- `Drone runs RC <n>, this ground station RC <m> — update the drone` (or
+  `…update the ground station` when the drone's version is the higher) — GS
+  mode, a verified DISC_ACK from a drone at another RC version
+  (`VrxState::VERSION_MISMATCH`); the header tag reads `Update needed`. The
+  state JSON carries `version_mismatch`, `drone_rc_version` and our own
+  `rc_version`.
 - After the first frame, no overlay text covers the video while the
   key-frame gate is unarmed. A freeze holds the last frame and GS mode
   requests an IDR instead of waiting; see "Key-frame recovery" below.
@@ -370,7 +376,7 @@ What the status overlay shows (`statusText()`, `web/ui/src/lib/view.js`):
 This page's ladder starts from whatever `web/CMakeLists.txt` embeds into the
 WASM module at build time. That is the bundle default,
 `gs/bundle/maburgs.default.toml` (6 rungs, all 20 MHz, top = rung 5
-mcs5/20), not a GS's own tuned `/etc/maburgs.toml`. The Config form (below)
+mcs5/20), not a GS's own tuned `maburgs.toml`. The Config form (below)
 overrides it per session. A GS box on the same drone may run a different
 ladder, so don't read this page's rung numbers as that GS's unless the form
 was left at its defaults.
@@ -751,14 +757,16 @@ for it.
 ### VTX tab
 
 The drone's parameter table (`common/include/mabur/config_params.h`
-`kTable`, 14 rows), edited live over the MAVLink tunnel's `ParamClient`
+`kTable`, 15 rows), edited live over the MAVLink tunnel's `ParamClient`
 (see "MAVLink seam" below). `VtxPanel.svelte` groups the rows under the
 table's section kickers in the order Camera, Encoder, Recorder, Power,
 Flight controller, Radio (`SECTION_KICKER` in `vtxparams.js`), rows in
 table order, laid out like the Config form (the windowed sidebar's ruled
-groups, the immersive panel's cards). One row is left off the tab
-(`HIDDEN`): RADIO_WALL_MARGN, which stays in the drone's table and
-settable over MAVLink. While REC_ENABLE reads Off, the recorder's
+groups, the immersive panel's cards). Two rows are left off the tab
+(`HIDDEN`), both still in the drone's table and settable over MAVLink:
+RADIO_WALL_MARGN, not an operator setting for this page, and
+RADIO_PWR_MODE, because the web GS runs no automatic wall measurement, so
+a switch to `offset` here would fly walls nobody measured. While REC_ENABLE reads Off, the recorder's
 own rows (REC_BITRATE, REC_FPS, REC_SIZE: `REC_SETTINGS`) are hidden too;
 picking On shows them at once, from the moment the set goes out. The rows are on screen from the moment
 the core starts (its first `onParams` push), greyed until the session
@@ -862,8 +870,8 @@ refuses the commit outright), the row's widget is rebuilt on the drone's
 value, so a refused toggle or edit never stays on screen beside its
 refusal. On success the bar fills, the status reads "✓ Saved", and both
 fade after about 1.5 s — unless the drone followed its `ACCEPTED` with a
-warning `STATUSTEXT` (a `RADIO_LDPC` set against walls measured under the
-other setting, [`docs/vtx-config-mavlink.md`](https://github.com/gilankpam/mabur/blob/master/docs/vtx-config-mavlink.md)): then "✓ Saved" stays in amber with the
+warning `STATUSTEXT`, if the drone sends one
+([`docs/vtx-config-mavlink.md`](https://github.com/gilankpam/mabur/blob/master/docs/vtx-config-mavlink.md)): then "✓ Saved" stays in amber with the
 warning as a reason line under the hint until the next set of that row.
 On an error the control gives one small shake, the
 status turns red, and a reason line appears under the hint (the only time
@@ -1547,13 +1555,11 @@ constants are pinned by `web/tests/colortrans.test.mjs` (see
   picture ([`docs/slices.md`](https://github.com/gilankpam/mabur/blob/master/docs/slices.md)) only between such resets.
 - **Spotter can never force an IDR.** No GS-relayed IDR request path exists
   (see "Spotter key frames" above and Follow-ups).
-- **Spotter cannot gate on `CAP_FRAME_WIRE`.** Spotter mode has no
-  rendezvous or caps exchange of its own, so its frame-wire gate is always
-  true (`web/src/web_gs.cpp`). GS mode, by contrast, only decodes while in
-  SESSION with a peer that has advertised `CAP_FRAME_WIRE`. A spotter
-  therefore cannot detect a caps-mismatched drone (a half-deployed
-  `RC_VERSION` flag-day pair, [`docs/deploy.md`](https://github.com/gilankpam/mabur/blob/master/docs/deploy.md)). Instead of refusing the
-  stream the way a caps-aware GS would, it feeds the decoder whatever
+- **Spotter cannot gate on the session.** Spotter mode has no rendezvous
+  of its own, so its video gate is always true (`web/src/web_gs.cpp`). GS
+  mode, by contrast, only decodes while in SESSION. A spotter therefore
+  cannot detect a drone at another `RC_VERSION`
+  ([`docs/deploy.md`](https://github.com/gilankpam/mabur/blob/master/docs/deploy.md)); it feeds the decoder whatever
   bitstream arrives, parseable or not.
 - **Chrome must run via the Nix wrapper** (`bin/google-chrome-stable`), not
   the raw `share/google/chrome/chrome` binary. The raw binary has no libEGL,

@@ -5,6 +5,9 @@ add_library(mabur_player_core STATIC
   src/key_timer.cpp
   src/button_bank.cpp
   src/menu_model.cpp
+  src/upgrade_info.cpp
+  src/upgrade_flow.cpp
+  src/upgrade_runner.cpp
   src/menu_apply.cpp
   src/menu_session.cpp
   src/channel_observe.cpp
@@ -24,10 +27,12 @@ add_library(mabur_player_core STATIC
   src/gs_font.cpp
   src/gs_draw.cpp
   src/gs_snapshot.cpp
+  src/walls_notice.cpp
   src/gs_source.cpp
   src/gs_layer.cpp
   src/gs_compact.cpp
   src/gs_metrics.cpp
+  src/arm_record.cpp
   src/osd_layout.cpp
   src/osd_raster.cpp
   src/osd_compose.cpp

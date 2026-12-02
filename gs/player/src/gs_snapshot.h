@@ -67,6 +67,23 @@ struct VtxState {
   std::vector<VtxRow> rows;
 };
 
+// One (channel, width) an automatic TX-power run could not measure.
+struct WallsFailed {
+  int ch = 0, bw = 0;
+  std::string why;
+};
+
+// link.walls: the automatic TX-power run -- the entry being asked while it
+// runs, then the last ended run's tally. `run` counts ended runs, plus one
+// while a run is running.
+struct WallsState {
+  bool running = false, measuring = false;
+  uint32_t run = 0, k = 0, n = 0;
+  int ch = 0, bw = 0;
+  uint32_t needed = 0, held = 0, measured = 0;
+  std::vector<WallsFailed> failed;
+};
+
 // One row of scan.members (ChannelCore::snapshot, the goggles Link > Channel
 // row's data): config order, one entry per channel-set member. `pair_lo`/
 // `pair_hi` are null at width 20 or when `ch` has no standard HT40 pair.
@@ -88,6 +105,10 @@ struct ScanRelocate {
   std::string state;
   int ch = 0;
   std::string why;
+};
+
+struct DroneIdentSnap {
+  std::string version, board, chip;
 };
 
 struct GsSnapshot {
@@ -140,6 +161,14 @@ struct GsSnapshot {
   // (link pairing). False when the block is absent (older
   // maburgs) or state is any other value.
   bool key_mismatch = false;
+  // link.state == "version_mismatch": the drone speaks another RC version
+  // (the pair found each other but cannot run the link).
+  bool version_mismatch = false;
+  // link.drone_ident: what the drone answered to the identity request; empty
+  // when absent, null or mistyped. Published even in version_mismatch.
+  std::optional<DroneIdentSnap> drone_ident;
+  // link.drone_rc_version: the drone's RC version while version_mismatch.
+  std::optional<int> drone_rc_version;
   // link.state == "session": the drone is linked. False for any other
   // state ("beaconing", "key_mismatch") and when the key is absent.
   bool session = false;
@@ -148,6 +177,10 @@ struct GsSnapshot {
   // 15 fps) because the FC reports DISARMED. False when the drone block is
   // null/absent (no telemetry yet, older maburgs) or the key is not a bool.
   bool low_power = false;
+  // drone.armed (Telem flags bit2 + bit5): the FC's arm state. nullopt while
+  // the drone does not know it (null), when the drone block is null/absent,
+  // or the key is not a bool.
+  std::optional<bool> armed;
   // drone.rec (VTX recorder): the drone recorder's state
   // (0 off, 1 recording, 2 error) and error code. Empty when the drone
   // block is null/absent or the keys are missing or mistyped.
@@ -198,6 +231,9 @@ struct GsSnapshot {
   // maburgs, or a malformed datagram) -- NOT a default-constructed
   // VtxState, so the menu can tell "never exported" from "exported empty".
   std::optional<VtxState> vtx;
+  // link.walls: empty when the block is absent (no run yet, or an older
+  // maburgs) or not an object.
+  std::optional<WallsState> walls;
 };
 
 // Decodes a sideport datagram. Returns false on unparseable input or a

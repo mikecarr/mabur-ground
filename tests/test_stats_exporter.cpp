@@ -121,6 +121,46 @@ TEST(link_carries_key_fp_and_mismatch_state_and_drone_auth_reject) {
   CHECK(j["drone"]["auth_reject"] == false);
 }
 
+TEST(drone_ident_null_by_default) {
+  Capture cap;
+  StatsExporter ex(1, 500, cap.fn());
+  ex.poll(1000, base_input());
+  CHECK(cap.last()["link"]["drone_ident"].is_null());
+}
+
+TEST(drone_ident_exported_under_link) {
+  Capture cap;
+  StatsExporter ex(1, 500, cap.fn());
+  StatsInput in = base_input();
+  in.drone_ident = mabur::ota::Ident{"v0.9.0", "board-x", "8812eu"};
+  ex.poll(1000, in);
+  json j = cap.last();
+  CHECK(j["link"]["drone_ident"]["version"] == "v0.9.0");
+  CHECK(j["link"]["drone_ident"]["board"] == "board-x");
+  CHECK(j["link"]["drone_ident"]["chip"] == "8812eu");
+}
+
+// A drone at another RC version: link.state names it and link.drone_rc_version
+// carries the number (null while none is known). A key mismatch outranks it.
+TEST(link_state_version_mismatch_carries_the_drone_rc_version) {
+  Capture cap;
+  StatsExporter ex(1, 500, cap.fn());
+  StatsInput in = base_input();
+  json j;
+  ex.poll(1000, in);
+  j = cap.last();
+  CHECK(j["link"]["drone_rc_version"].is_null());
+  in.version_mismatch = true;
+  in.drone_rc_version = 18;
+  ex.poll(1500, in);
+  j = cap.last();
+  CHECK(j["link"]["state"] == "version_mismatch");
+  CHECK(j["link"]["drone_rc_version"] == 18);
+  in.key_mismatch = true;
+  ex.poll(2000, in);
+  CHECK(cap.last()["link"]["state"] == "key_mismatch");
+}
+
 // link-rtt: link.rtt is null until the estimator has a sample,
 // then carries the control-path RTT (EWMA + session min + n), the filtered
 // pts offset, and floor_ms when the anchor was usable — all from StatsInput,
@@ -526,6 +566,31 @@ TEST(stream_rows_ignore_telem_use_commanded_overhead) {
   const json j = cap.last();
   CHECK(std::abs(j["link"]["streams"][0]["ov"].get<double>() - 0.25) < 1e-9);
   CHECK(std::abs(j["link"]["streams"][1]["ov"].get<double>() - 0.5) < 1e-9);
+}
+
+// drone.armed: Telem flags bit2 (known) + bit5 (armed); null while the
+// drone does not know (FC silent), and null for armed-without-known.
+TEST(drone_armed_from_flags) {
+  Capture cap;
+  StatsExporter ex(1, 500, cap.fn());
+  StatsInput in = base_input();
+  mabur::rc::Telem t;
+  t.tlm_seq = 1;
+  in.telem_rx_ms = 900;
+  const struct { uint8_t flags; const char* want; } cases[] = {
+      {0x00, "null"}, {mabur::rc::kTelemArmKnown, "false"},
+      {mabur::rc::kTelemArmKnown | mabur::rc::kTelemArmed, "true"},
+      {mabur::rc::kTelemArmed, "null"}};
+  uint64_t now = 1000;
+  for (const auto& c : cases) {
+    t.flags = c.flags;
+    in.telem = t;
+    ex.poll(now, in);
+    now += 500;
+    const json j = cap.last();
+    REQUIRE(j["drone"].contains("armed"));
+    CHECK(j["drone"]["armed"].dump() == c.want);
+  }
 }
 
 TEST(drone_section_null_then_rates) {
@@ -1431,14 +1496,16 @@ TEST(link_mav_block) {
   in.mav.t.tx_frames = 4; in.mav.t.tx_packets = 9;
   in.mav.t.rx_frames = 7; in.mav.t.rx_packets = 20;
   in.mav.t.drop_unlinked = 2; in.mav.t.drop_bad_packet = 3; in.mav.t.drop_oversize = 1;
+  in.mav.t.drop_not_update = 5;
   in.mav.peer = true;
   ex.poll(1600, in);
   json j = cap.last();
   REQUIRE(j["link"].contains("mav"));
-  CHECK(j["link"]["mav"].size() == 4);
+  CHECK(j["link"]["mav"].size() == 5);
   CHECK(j["link"]["mav"]["tx"] == 4);
   CHECK(j["link"]["mav"]["rx"] == 7);
   CHECK(j["link"]["mav"]["reject"] == 6);
+  CHECK(j["link"]["mav"]["drop_not_update"] == 5);
   CHECK(j["link"]["mav"]["peer"] == true);
   in.mav.peer = false;
   ex.poll(2200, in);
@@ -1523,6 +1590,43 @@ TEST(link_vtx_block_exported_when_present) {
   in.vtx.present = false;
   ex.poll(2200, in);
   CHECK(!cap.last()["link"].contains("vtx"));
+}
+
+// link.walls: the automatic wall run -- the entry being asked while it
+// runs and the last ended run's tally, every key always there -- and absent
+// until a run has started.
+TEST(link_walls_block_reports_the_running_entry_and_the_last_result) {
+  Capture cap;
+  StatsExporter ex(1, 500, cap.fn());
+  StatsInput in = base_input();
+  in.walls.present = true;
+  in.walls.running = true;
+  in.walls.run = 2;
+  in.walls.k = 6; in.walls.n = 8;
+  in.walls.ch = 64; in.walls.bw = 40;
+  in.walls.measuring = true;
+  in.walls.needed = 8; in.walls.held = 7; in.walls.measured = 0;
+  in.walls.failed = {{112, 40, "disturbed"}};
+  ex.poll(1000, in);
+  json j = cap.last();
+  REQUIRE(j["link"].contains("walls"));
+  const json& w = j["link"]["walls"];
+  CHECK(w.size() == 11);
+  CHECK(w["running"] == true);
+  CHECK(w["run"] == 2);
+  CHECK(w["k"] == 6);
+  CHECK(w["n"] == 8);
+  CHECK(w["ch"] == 64);
+  CHECK(w["bw"] == 40);
+  CHECK(w["measuring"] == true);
+  CHECK(w["needed"] == 8);
+  CHECK(w["held"] == 7);
+  CHECK(w["measured"] == 0);
+  REQUIRE(w["failed"].size() == 1);
+  CHECK(w["failed"][0] == json({{"ch", 112}, {"bw", 40}, {"why", "disturbed"}}));
+  in.walls.present = false;
+  ex.poll(1600, in);
+  CHECK(!cap.last()["link"].contains("walls"));
 }
 
 MTEST_MAIN

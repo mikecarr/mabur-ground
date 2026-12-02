@@ -11,8 +11,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -26,6 +29,7 @@
 #include "mabur/dvr_name.h"
 #include "mabur/raw_dvr.h"
 #include "gs_font.h"
+#include "arm_record.h"
 #include "gs_metrics.h"
 #include "gs_layer.h"
 #include "osd_compose.h"
@@ -48,12 +52,15 @@
 #include "menu_model.h"
 #include "menu_session.h"     // bank events -> model -> applier, and the GS view refresh
 #include "menu_tree.h"
+#include "walls_notice.h"
 #include "menu_view_feed.h"   // paces view() and keeps a change owed until composed
 #include "osd_wanted.h"       // osd_plane_wanted: the menu claims the OSD plane too
 #include "rec_button.h"
 #include "rec_control.h"  // maburgs::kRecControlPort
 #include "ring_client.h"
 #include "stream_feeder.h"
+#include "upgrade_flow.h"    // the update pages behind the Firmware rows
+#include "upgrade_runner.h"  // runs gs-upgrade for them
 #include "video_backend.h"
 #include "core_control_client.h"  // sends the button's VTX wish + refresh reports to maburgs
 #include "splash_image.h"  // startup splash asset + cover-fit painter
@@ -974,8 +981,9 @@ int main(int argc, char** argv) {
   // re-checked per iteration, so getting here does not guarantee anything
   // is ever drawn. The intake (gs_src) also feeds the settings menu's link
   // state: with the menu on it opens at startup and stays open for the
-  // run, and the bar's switch only adds or drops its layers. Without the
-  // menu it opens and closes with the bar, as the bar's live gate.
+  // run, and the bar's switch only adds or drops its layers. Record on arm
+  // (dvr.record_on_arm) holds it open the same way, for drone.armed.
+  // Without either it opens and closes with the bar, as the bar's live gate.
   //
   // Three layers, not one: two DRM buffers plus the burned DVR's index map,
   // all three needing their own record of what they already show. See
@@ -995,9 +1003,9 @@ int main(int argc, char** argv) {
     return true;
   };
   // The bar's layers are gone (dropped, or a layout they do not fit): the
-  // intake goes with them unless the menu still reads it.
+  // intake goes with them unless the menu or record on arm still reads it.
   auto release_gs_source = [&]() {
-    if (!menu_on) gs_src.reset();
+    if (!menu_on && !cfg.dvr.record_on_arm) gs_src.reset();
   };
   auto open_gs_osd = [&](maburplay::RecTarget t, std::string* err) -> bool {
     if (!open_gs_source(err)) return false;
@@ -1025,6 +1033,13 @@ int main(int argc, char** argv) {
     std::string err;
     if (!open_gs_source(&err))
       std::fprintf(stderr, "maburplay: menu: no link state -- %s\n", err.c_str());
+  }
+  // Record on arm reads the drone's arm state off the same intake, so it
+  // keeps it open with the bar and the menu both off.
+  if (cfg.dvr.record_on_arm && !gs_src) {
+    std::string err;
+    if (!open_gs_source(&err))
+      std::fprintf(stderr, "maburplay: rec: record on arm has no arm state -- %s\n", err.c_str());
   }
   // The menu's two layers, laid out on the first real surface like the bar.
   if (menu_on) {
@@ -2068,6 +2083,8 @@ int main(int argc, char** argv) {
   // The display-mismatch banner: the camera's rate has no display mode and
   // the display shows it at the nearest one. Empty when there is none.
   [[maybe_unused]] std::string g_display_banner;
+  // The automatic TX-power run's banner line, under the mismatch's.
+  maburplay::WallsNotice walls_notice;
   // Phase margins taken from the release thread each iteration.
   std::vector<maburplay::ReleaseLoop::MarginSample> margins;
   margins.reserve(maburplay::ReleaseLoop::kMarginCap);
@@ -2323,6 +2340,21 @@ int main(int argc, char** argv) {
   live_hooks.osd_layers = apply_display;
   live_hooks.next_start = apply_dvr;
   live_hooks.menu = [&](const maburplay::Config& c) { cfg.menu = c.menu; };
+  // dvr.record_on_arm / dvr.disarm_stop_s act on the next loop iteration;
+  // turning it on opens the sideport intake if neither the bar nor the menu
+  // holds it, turning it off lets it go again under the same rule.
+  live_hooks.arm_record = [&](const maburplay::Config& c) {
+    cfg.dvr.record_on_arm = c.dvr.record_on_arm;
+    cfg.dvr.disarm_stop_s = c.dvr.disarm_stop_s;
+    if (cfg.dvr.record_on_arm && !gs_src) {
+      std::string err;
+      if (!open_gs_source(&err))
+        std::fprintf(stderr, "maburplay: rec: record on arm has no arm state -- %s\n",
+                     err.c_str());
+    } else if (!cfg.dvr.record_on_arm && gs_src && !composer.gs_present()) {
+      release_gs_source();
+    }
+  };
   // display.refresh_sync: the running lock takes the new mode (nudge <->
   // follow restarts its window; off releases the register to the mode's
   // own value) and a NUDGE reach latch is dropped. Housekeeping's actuator
@@ -2401,6 +2433,66 @@ int main(int argc, char** argv) {
     return display_lock && display_lock->available() && !display_lock->refused();
   };
 #endif
+  // Updating the GS from the Firmware rows: built only with the menu, the one
+  // place its pages are drawn and its keys come from. The flash itself runs
+  // in gs-upgrade and does not depend on this process.
+  std::optional<maburplay::UpgradeRunner> upgrader;
+  std::optional<maburplay::UpgradeFlow> upgrade_flow;
+  std::string upgrade_board;
+  std::string upgrade_toast;
+  std::string upgrade_drone_board;    // the drone's own board: names its release asset
+  std::string upgrade_drone_version;  // the ident the drone check was started for
+  std::string upgrade_job;  // the find/check in flight: "find", "stable", "snapshot" or "drone"
+  std::string update_cached;  // the menu's update mark, see update_available
+  uint64_t update_read_ms = 0;
+  bool update_read = false;
+  if (menu_on) {
+    std::ifstream osr_file("/etc/os-release");
+    const std::string osr((std::istreambuf_iterator<char>(osr_file)),
+                          std::istreambuf_iterator<char>());
+    menu_deps.gs_version = maburplay::os_release_value(osr, "VERSION");
+    upgrade_board = maburplay::os_release_value(osr, "BUILD_CONFIG");
+    upgrader.emplace();
+    upgrade_flow.emplace(menu_deps.gs_version, upgrade_board);
+    menu_deps.upgrade_file = [&] {
+      if (!upgrader->find()) return;
+      upgrade_job = "find";
+      std::fprintf(stderr, "maburplay: upgrade: find\n");
+    };
+    menu_deps.upgrade_online = [&](const std::string& channel) {
+      if (!upgrader->check(channel)) return;
+      upgrade_job = channel;
+      std::fprintf(stderr, "maburplay: upgrade: check %s\n", channel.c_str());
+    };
+    menu_deps.upgrade_drone = [&] {
+      const bool stale = !gs_src || gs_src->stale(mono_ms());
+      const maburplay::GsSnapshot* snap = gs_src ? &gs_src->snapshot() : nullptr;
+      const std::string why = maburplay::drone_block_text(snap, stale);
+      if (!why.empty()) {
+        upgrade_toast = why;  // shown by the loop: menu_model is built after these hooks
+        return;
+      }
+      const maburplay::DroneIdentSnap& id = *snap->drone_ident;
+      if (!upgrader->check_drone(id.version, id.board)) return;
+      upgrade_job = "drone";
+      upgrade_drone_version = id.version;
+      upgrade_drone_board = id.board;
+      std::fprintf(stderr, "maburplay: upgrade: check drone\n");
+    };
+    menu_deps.upgrade_busy = [&] { return upgrader->busy(); };
+    // The rows read this on every view rebuild on the player loop: the file
+    // is re-read at most once a second. The cache lives out here because the
+    // tree copies its deps on every rebuild.
+    menu_deps.update_available = [&] {
+      const uint64_t now = mono_ms();
+      if (!update_read || now - update_read_ms >= 1000) {
+        update_read = true;
+        update_cached = upgrader->available();
+        update_read_ms = now;
+      }
+      return update_cached;
+    };
+  }
   // The tree is rebuilt on every model call, so its snapshot pointer follows
   // gs_src as it is now.
   maburplay::MenuModel menu_model([&] {
@@ -2420,8 +2512,54 @@ int main(int argc, char** argv) {
   maburplay::UdpGsViewSource gs_view_source(gs_client);
   maburplay::MenuSession menu(menu_model, menu_applier, gs_view_source, gs_view);
   menu.log = [](const std::string& line) { std::fprintf(stderr, "%s\n", line.c_str()); };
-  // The menu's view for the composer (menu_view_feed.h).
+  // The menu's view for the composer (menu_view_feed.h). An update page is
+  // drawn even with the menu closed: an install's progress must stay on screen.
   [[maybe_unused]] maburplay::MenuViewFeed menu_feed;
+  auto menu_view = [&](uint64_t t) {
+    maburplay::MenuView v = menu_model.view(t);
+    if (upgrade_flow) {
+      v.upgrade = upgrade_flow->page();
+      if (v.upgrade.shown) v.open = true;
+    }
+    return v;
+  };
+  // The update page's commands: start and cancel go to gs-upgrade.
+  std::string upgrade_logged;  // "<state> <phase>" of the last status line logged
+  auto upgrade_cmd = [&](const maburplay::UpgradeCmd& c) {
+    using Kind = maburplay::UpgradeCmd::Kind;
+    if (c.kind == Kind::kCancel) {
+      std::fprintf(stderr, "maburplay: upgrade: cancel\n");
+      upgrader->cancel();
+      return;
+    }
+    if (c.kind != Kind::kStartFile && c.kind != Kind::kStartOnline &&
+        c.kind != Kind::kStartDrone)
+      return;
+    const std::string& what = c.version.empty() ? c.arg : c.version;
+    std::fprintf(stderr, "maburplay: upgrade: start %s\n", what.c_str());
+    upgrade_logged.clear();
+    std::string why;
+    if (upgrader->start(c, &why)) return;
+    std::fprintf(stderr, "maburplay: upgrade: start failed: %s\n", why.c_str());
+    maburplay::UpgradeStatus st;
+    st.state = "error";
+    st.msg = why;
+    upgrade_flow->on_status(st);
+  };
+  // gs-upgrade's status file (the page's progress, the ui-ready ask) is read
+  // at most this often.
+  constexpr uint64_t kUpgradeStatusMs = 250;
+  uint64_t upgrade_status_ms = 0;
+  bool upgrade_ui_ready = false;  // marked for the run now in its stop phase
+  // Set once ui-ready is marked; while the page still shows that run, the
+  // record button and SIGUSR1 start no recording on the rootfs being written.
+  bool upgrade_rec_held = false;
+  // Record on arm (dvr.record_on_arm): edge tracker over drone.armed.
+  maburplay::ArmRecord arm_rec;
+  // drone.armed older than this is not acted on: the drone sends Telem at
+  // 1 Hz (and at once on an arm change), so one lost Telem plus the
+  // sideport's own period still counts as current.
+  constexpr int64_t kArmTlmMaxAgeMs = 2000;
 
   // MABUR_MENU_DEBUG's "key" verb queues here; drained into the exact same
   // per-tick loop that consumes bank.poll() below, so an injected event
@@ -2435,7 +2573,7 @@ int main(int argc, char** argv) {
                              const std::string& rest) -> std::optional<std::string> {
       // Computed only when the menu is actually on: with it off there is
       // nothing to dump, and nothing here needs the cost of asking.
-      const maburplay::MenuView view = menu_on ? menu_model.view(mono_ms()) : maburplay::MenuView{};
+      const maburplay::MenuView view = menu_on ? menu_view(mono_ms()) : maburplay::MenuView{};
       std::optional<maburplay::KeyEvent> key;
       if (std::optional<std::string> reply =
               maburplay::handle_menu_debug_verb(verb, rest, menu_on, view, &key)) {
@@ -2468,11 +2606,42 @@ int main(int argc, char** argv) {
     // One ioctl per iteration (~500/s, microseconds each) -- far under the
     // ~1.5 ms budget tools/bench/gs_osd_bench.cpp polices for this loop.
     if ((rec_button.is_open() && rec_button.poll(mono_ms())) || g_rec_toggle.exchange(false)) {
-      if (rec_on) {
+      if (upgrade_rec_held && upgrade_flow->page().running) {
+        std::fprintf(stderr, "maburplay: upgrade: record toggle ignored\n");
+      } else if (rec_on) {
         rec_stop();
         follow_live_rec();  // a dvr.* set during the recording takes over now
       } else {
         rec_start();
+      }
+      arm_rec.on_manual();
+    }
+    // Record on arm: the drone's arm state, when it is known and current.
+    // A quiet sideport or telemetry older than the drone's own freshness
+    // window reads Unknown, which never starts or stops anything.
+    {
+      const uint64_t now_ms = mono_ms();
+      maburplay::ArmState arm = maburplay::ArmState::Unknown;
+      if (gs_src && gs_src->have_any() && !gs_src->stale(now_ms)) {
+        const maburplay::GsSnapshot& snap = gs_src->snapshot();
+        const bool fresh = snap.drone_tlm_age_ms && *snap.drone_tlm_age_ms <= kArmTlmMaxAgeMs;
+        if (snap.armed && fresh)
+          arm = *snap.armed ? maburplay::ArmState::Armed : maburplay::ArmState::Disarmed;
+      }
+      const bool held = upgrade_rec_held && upgrade_flow->page().running;
+      switch (arm_rec.step(cfg.dvr.record_on_arm && !held, cfg.dvr.disarm_stop_s, arm, rec_on,
+                           now_ms)) {
+        case maburplay::ArmAction::Start:
+          std::fprintf(stderr, "maburplay: rec: arm START\n");
+          rec_start();
+          break;
+        case maburplay::ArmAction::Stop:
+          std::fprintf(stderr, "maburplay: rec: disarm STOP\n");
+          rec_stop();
+          follow_live_rec();
+          break;
+        case maburplay::ArmAction::None:
+          break;
       }
     }
     // A live set: its apply runs here, between two iterations' work.
@@ -2487,9 +2656,88 @@ int main(int argc, char** argv) {
         events.insert(events.end(), menu_injected_keys.begin(), menu_injected_keys.end());
         menu_injected_keys.clear();
       }
-      for (const maburplay::KeyEvent& e : events)
+      for (const maburplay::KeyEvent& e : events) {
+        // An update page takes every key while it is up.
+        if (upgrade_flow->active()) {
+          if (const std::optional<maburplay::UpgradeKey> k = maburplay::upgrade_key(e))
+            upgrade_cmd(upgrade_flow->key(*k));
+          continue;
+        }
         if (const std::optional<bool> repeat = menu.key(e, now_ms)) bank.set_repeat(*repeat);
+      }
       menu.tick(now_ms);
+      if (!upgrade_toast.empty()) {
+        menu_model.toast(upgrade_toast, now_ms);
+        upgrade_toast.clear();
+      }
+      if (upgrade_job == "find") {
+        if (std::optional<maburplay::UpgradeRunner::FindResult> r = upgrader->poll_find()) {
+          upgrade_job.clear();
+          if (r->pkgs.empty() && !r->error.empty()) {
+            menu_model.toast(r->error, now_ms);
+          } else {
+            upgrade_flow->show_packages(std::move(r->pkgs));
+            if (!upgrade_flow->toast().empty()) menu_model.toast(upgrade_flow->toast(), now_ms);
+          }
+        }
+      } else if (!upgrade_job.empty()) {
+        const bool drone_job = upgrade_job == "drone";
+        if (std::optional<maburplay::UpgradeRunner::CheckResult> r =
+                drone_job ? upgrader->poll_check_drone(upgrade_drone_board)
+                          : upgrader->poll_check(upgrade_board)) {
+          if (r->rel && drone_job)
+            upgrade_flow->show_drone_release(*r->rel, upgrade_drone_version);
+          else if (r->rel)
+            upgrade_flow->show_release(*r->rel, upgrade_job);
+          else
+            menu_model.toast(r->error, now_ms);
+          upgrade_job.clear();
+        }
+      }
+      if (now_ms - upgrade_status_ms >= kUpgradeStatusMs) {
+        upgrade_status_ms = now_ms;
+        if (upgrade_flow->active()) {
+          if (std::optional<maburplay::UpgradeStatus> st = upgrader->status()) {
+            // A run killed before its final status would hold the page (and
+            // every key) forever. A write-phase error reads "Write failed".
+            if (st->state == "running" && upgrade_flow->page().running && !upgrader->run_alive()) {
+              st->state = "error";
+              st->msg = "The update stopped \xe2\x80\x94 nothing was changed";
+            }
+            const std::string at = st->state + " " + st->phase;
+            if (at != upgrade_logged) {
+              upgrade_logged = at;
+              std::fprintf(stderr, "maburplay: upgrade: status %s %llu/%llu%s%s\n",
+                           st->phase.c_str(), static_cast<unsigned long long>(st->done),
+                           static_cast<unsigned long long>(st->total),
+                           st->state == "running" ? "" : (" " + st->state).c_str(),
+                           st->msg.empty() ? "" : (" " + st->msg).c_str());
+            }
+            upgrade_flow->on_status(*st);
+          }
+        }
+        // gs-upgrade waits in its stop phase for this: any recording is
+        // finished and the player is locked in memory before the rootfs it
+        // runs from is overwritten. Checked with no page up too, so a player
+        // restarted during a run still closes its recording.
+        const bool wants = upgrader->wants_ui_ready();
+        if (wants && !upgrade_ui_ready) {
+          upgrade_ui_ready = true;
+          upgrade_rec_held = true;
+          if (rec_on) {
+            rec_stop();
+            follow_live_rec();
+          }
+          std::string why;
+          if (upgrader->mark_ui_ready(&why))
+            std::fprintf(stderr, "maburplay: upgrade: ui ready (mlockall ok)\n");
+          else
+            std::fprintf(stderr, "maburplay: upgrade: ui ready (mlockall failed: %s)\n",
+                         why.c_str());
+        }
+        if (!wants) upgrade_ui_ready = false;
+        if (!upgrade_flow->page().running) upgrade_rec_held = false;
+      }
       // Holds maburgs' measuring lease for exactly as long as the Channel
       // picker is open on the model, including a whole-menu close with
       // the picker still open underneath it.
@@ -2520,7 +2768,7 @@ int main(int argc, char** argv) {
     // current decision on its very next present()/commit_osd_if_pending().
     if (menu_on && presenter) {
       const maburplay::SplashMenuGate::Decision d =
-          splash_menu_gate.tick(menu_model.is_open(), pump.have_frame());
+          splash_menu_gate.tick(menu_model.is_open() || upgrade_flow->active(), pump.have_frame());
       presenter->set_osd_over_splash(d.allow_over_splash);
       if (d.allow_over_splash != over_splash_logged) {
         over_splash_logged = d.allow_over_splash;
@@ -3086,10 +3334,13 @@ int main(int argc, char** argv) {
       // keeps it until it changes again.
       if (composer.menu_present()) {
         const uint64_t now_ms = mono_ms();
-        menu_model.set_banner(g_display_banner);
+        // tick() runs whichever line wins, so its timers keep counting.
+        const maburplay::GsSnapshot* ws = gs_src && !gs_src->stale(now_ms) ? &gs_src->snapshot() : nullptr;
+        const std::string walls_line =
+            walls_notice.tick(ws && ws->walls ? &*ws->walls : nullptr, now_ms);
+        menu_model.set_banner(g_display_banner.empty() ? walls_line : g_display_banner);
         composer.menu_tick(now_ms);
-        in.menu = menu_feed.next(now_ms, menu.generation(),
-                                 [&](uint64_t t) { return menu_model.view(t); });
+        in.menu = menu_feed.next(now_ms, menu.generation() + upgrade_flow->generation(), menu_view);
         in.menu_dirty = in.menu != nullptr;
       }
       const bool want = composer.wants(in);

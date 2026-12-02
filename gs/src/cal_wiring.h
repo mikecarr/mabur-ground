@@ -7,9 +7,13 @@
 // drive it with plain snapshots.
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
+#include "auto_walls.h"
+#include "cal_plan.h"
 #include "cal_session.h"
 #include "mabur/cal_proto.h"
 #include "stats_exporter.h"
@@ -19,12 +23,8 @@ namespace maburgs {
 // The state name `maburcal status` prints ("await_ack", "sweep", ...).
 const char* cal_state_name(CalSession::State st);
 
-// "verify" during the verify pass, else the running sweep's own kind:
-// "power" or "capacity".
+// The running sweep's kind: "wall" or "capacity".
 const char* cal_kind_name(const CalSnapshot& snap);
-
-// The operator's token for one sweep: power20, power40, cap20, cap40.
-std::string cal_sweep_token(const mabur::cal::SweepSpec& spec);
 
 // The dot11 header every calibration frame flies under: the drone's
 // RadioTx sends QoS-Data, a 24-byte header plus 2 bytes of QoS control.
@@ -53,14 +53,55 @@ size_t route_cal_body(CalSession& s, int card, const uint8_t* body, size_t len, 
 void feed_cal_packet(CalSession& s, const uint8_t* bytes, size_t n, uint64_t now_ms);
 
 // The widest sweep a run may ask for: the narrower of the GS's own derived
-// receiver width and the linked drone's (its DiscAck agreed_width, 0 = not
-// heard yet). A GS flying 40 still cannot calibrate 40 against a drone that
-// flies only 20; unlinked or before a DiscAck, the GS's width stands (a
-// start refuses on a down link anyway).
+// receiver width and the linked drone's (its Telem width, 0 = no Telem yet).
+// A GS flying 40 still cannot calibrate 40 against a drone that flies only
+// 20; unlinked or before the first Telem, the GS's width stands (a start
+// refuses on a down link anyway).
 uint8_t cal_effective_width(uint8_t gs_width, bool linked, uint8_t peer_width);
 
 // The sideport's link.cal input: present only while the run owns the air.
 StatsCalIn cal_sideport(const CalSession& s);
+
+// The sideport's link.walls input: absent until `a` has started a run. While
+// `a`'s run is active the session's current entry is the one being asked;
+// the tally is the last ended run's.
+StatsWallsIn walls_sideport(const AutoWalls& a, const CalSession& s);
+
+// One core tick's view of what the automatic wall run depends on. The
+// parameter fields must describe the current drone session: the caller
+// reads them after ParamHost::tick() has seen this tick's session.
+struct AutoWallsTickIn {
+  bool in_session = false;
+  bool cal_capable = false;  // the linked peer's caps are known and carry CAP_CALIBRATE
+  bool pick_open = false;    // the boot channel pick has not closed
+  bool video = false;        // link video is flowing (VrxController::video_flowing)
+  ParamListState list = ParamListState::None;
+  bool table_mismatch = false;
+  std::optional<std::string> pwr_mode;  // RADIO_PWR_MODE's value text; nullopt: none yet
+  std::optional<std::string> chip;      // the drone's IDENT chip; nullopt: no answer yet
+  bool ident_gave_up = false;           // DroneIdent::gave_up(): no IDENT answer will come
+  std::vector<mabur::cal::SweepSpec> needed;
+};
+
+// Runs AutoWalls against the session once per core tick: starts a run when
+// it is due (no pick, ask only if missing, go on past a failed entry),
+// watches it end, and returns the lines that narrate it, without a prefix.
+// A refused start is retried every tick and logged once per distinct reason.
+// A link drop that dismissed a waiting trigger of a drone that could have
+// triggered says so once. An entry of the ended run's failed list the drone
+// reports measured after the stop says so once. RADIO_PWR_MODE read as none (in session, list
+// complete) aborts the automatic run, never a manual one, and its result
+// names no failed entry.
+class AutoWallsDriver {
+ public:
+  std::vector<std::string> tick(CalSession& s, const AutoWallsTickIn& in, uint64_t now_ms);
+  const AutoWalls& walls() const { return walls_; }
+
+ private:
+  AutoWalls walls_;
+  std::random_device rd_;
+  std::string refused_;  // the last refusal logged
+};
 
 // Turns successive snapshots (one per core tick) into the run's milestone
 // lines: the start (at the moment the run first commands the drone, after

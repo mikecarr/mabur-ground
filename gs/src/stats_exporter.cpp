@@ -207,7 +207,15 @@ bool StatsExporter::poll(uint64_t now_ms, const StatsInput& in) {
   json& link = j["link"];
   link["channel"] = in.channel;
   link["width"] = in.width;
-  link["state"] = in.key_mismatch ? "key_mismatch" : in.in_session ? "session" : "beaconing";
+  link["state"] = in.key_mismatch       ? "key_mismatch"
+                  : in.version_mismatch ? "version_mismatch"
+                  : in.in_session       ? "session"
+                                        : "beaconing";
+  link["drone_rc_version"] = in.drone_rc_version ? json(*in.drone_rc_version) : json(nullptr);
+  link["drone_ident"] = in.drone_ident
+      ? json{{"version", in.drone_ident->version}, {"board", in.drone_ident->board},
+             {"chip", in.drone_ident->chip}}
+      : json(nullptr);
   link["key_fp"] = in.key_fp;
   link["tx_card"] = in.tx_card;
   // OpPoint.overhead is a base/enh pair (same-rate fixed pairs): export
@@ -296,6 +304,7 @@ bool StatsExporter::poll(uint64_t now_ms, const StatsInput& in) {
     link["mav"] = {{"tx", t.tx_frames},
                    {"rx", t.rx_frames},
                    {"reject", t.drop_unlinked + t.drop_bad_packet + t.drop_oversize},
+                   {"drop_not_update", t.drop_not_update},
                    {"peer", in.mav.peer}};
   }
   // Calibration run progress (docs/calibration.md): only while a run owns
@@ -306,6 +315,20 @@ bool StatsExporter::poll(uint64_t now_ms, const StatsInput& in) {
                    {"kind", in.cal.kind},
                    {"bw", in.cal.bw},
                    {"cell", std::to_string(in.cal.cell_i) + "/" + std::to_string(in.cal.cell_n)}};
+  }
+  // The automatic wall run (docs/observability.md): every key always there,
+  // the running entry's zeroed between runs and the tally zeroed before the
+  // first run ends.
+  if (in.walls.present) {
+    json failed = json::array();
+    for (const auto& f : in.walls.failed)
+      failed.push_back({{"ch", f.ch}, {"bw", f.bw}, {"why", f.why}});
+    link["walls"] = {{"running", in.walls.running}, {"run", in.walls.run},
+                     {"k", in.walls.k},             {"n", in.walls.n},
+                     {"ch", in.walls.ch},           {"bw", in.walls.bw},
+                     {"measuring", in.walls.measuring}, {"needed", in.walls.needed},
+                     {"held", in.walls.held},       {"measured", in.walls.measured},
+                     {"failed", std::move(failed)}};
   }
   // ParamHost's hosted MAVLink parameter client (docs/gs-menu.md,
   // docs/vtx-config-mavlink.md "Ground client"): the drone's settings as
@@ -705,6 +728,13 @@ bool StatsExporter::poll(uint64_t now_ms, const StatsInput& in) {
     // the drone is deliberately at low_power.bitrate_kbps / fps because
     // the FC reports DISARMED. maburtop shows LP; the compact OSD tints fps.
     d["low_power"] = (t.flags & 0x80) != 0;
+    // The FC's arm state (flags bit2 known + bit5 armed): null while the
+    // drone has no fresh MSP_STATUS reply, so "disarmed" and "no FC data"
+    // stay apart. The DVR's record-on-arm reads it.
+    if (t.flags & mabur::rc::kTelemArmKnown)
+      d["armed"] = (t.flags & mabur::rc::kTelemArmed) != 0;
+    else
+      d["armed"] = nullptr;
     // Control-frame auth rejections this telemetry period, flags bit1
     // (link pairing). One period around a drone restart is the
     // expected transient; sustained = a bug or two controllers at once.

@@ -289,9 +289,10 @@ cmake -S . -B build-arm64 -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64-musl.cmake \
   -DDEVOURER_LOG_MAX_LEVEL=WARN \
   -DMABUR_PLAYER_HW=ON -DMABUR_MPP_ROOT="$MABUR_MPP_ROOT" -DMABUR_DRM_ROOT="$MABUR_DRM_ROOT"
 
-cmake --build build-arm64 -j"$(nproc)" --target maburgs linkbench-rx maburplay encosd nhm-reset-probe
+cmake --build build-arm64 -j"$(nproc)" --target maburgs maburup linkbench-rx maburplay encosd nhm-reset-probe
 
 "${TARGET_TRIPLE}-strip" build-arm64/gs/maburgs -o out/arm64/maburgs-static
+"${TARGET_TRIPLE}-strip" build-arm64/gs/maburup -o out/arm64/maburup
 "${TARGET_TRIPLE}-strip" build-arm64/bench/linkbench-rx/linkbench-rx -o out/arm64/linkbench-rx
 "${TARGET_TRIPLE}-strip" build-arm64/bench/nhmreset/nhm-reset-probe -o out/arm64/nhm-reset-probe
 "${TARGET_TRIPLE}-strip" build-arm64/gs/player/maburplay -o out/arm64/maburplay-static
@@ -323,9 +324,9 @@ cp gs/player/bundle/splash.bin out/arm64/splash.bin
 
 # The default player config, staged the same way. Unlike the three assets
 # above there is no `gs/player/bundle/install.sh` to place it, so the
-# operator copies it to /etc/maburplay.toml by hand (see docs/deploy.md's
-# "JSON to TOML cutover") -- without it S97maburplay's `-c /etc/maburplay.toml`
-# has nothing to read, maburplay exits 2, and the wrapper treats exit 2 as
+# operator copies it to the config path by hand (see docs/deploy.md's
+# "JSON to TOML cutover") -- without it S97maburplay's `-c` (/config, else
+# /etc/maburplay.toml) has nothing to read, maburplay exits 2, and the wrapper treats exit 2 as
 # terminal: no respawn, permanently black GS screen.
 cp gs/player/bundle/maburplay.default.toml out/arm64/maburplay.default.toml
 

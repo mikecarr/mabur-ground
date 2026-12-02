@@ -138,6 +138,33 @@ class TopBarTest(unittest.TestCase):
         self.assertIn((start, len("CAL capacity20 3/8"), "warn"), spans)
         compact = " ".join(render_rows_compact(_fresh(d), 100.2, 200))
         self.assertIn("CAL capacity20 3/8", compact)
+        # A wall sweep is measured on the drone: seconds since its ack.
+        d = dict(DGRAM, link=dict(DGRAM["link"],
+                                  cal={"state": "sweep", "sweep": "1/4",
+                                       "kind": "wall", "bw": 20,
+                                       "cell": "7/20"}))
+        text, _ = panel_topbar(_fresh(d), 100.2)[0]
+        self.assertIn("CAL wall20 7s", text)
+        self.assertNotIn("7/20", text)
+
+    def test_walls_cell(self):
+        # link.walls: the automatic wall run, absent before the first run.
+        text, _ = panel_topbar(_fresh(), 100.2)[0]
+        self.assertNotIn("walls", text)
+        walls = {"running": True, "run": 1, "k": 6, "n": 8, "ch": 64, "bw": 40,
+                 "measuring": True, "needed": 0, "held": 0, "measured": 0, "failed": []}
+        d = dict(DGRAM, link=dict(DGRAM["link"], walls=walls))
+        text, _ = panel_topbar(_fresh(d), 100.2)[0]
+        self.assertIn("walls 6/8 ch64/40", text)
+        compact = " ".join(render_rows_compact(_fresh(d), 100.2, 200))
+        self.assertIn("walls 6/8 ch64/40", compact)
+        d = dict(DGRAM, link=dict(DGRAM["link"], walls=dict(walls, running=False)))
+        text, _ = panel_topbar(_fresh(d), 100.2)[0]
+        self.assertIn("walls ok", text)
+        failed = [{"ch": 112, "bw": 40, "why": "disturbed"}]
+        d = dict(DGRAM, link=dict(DGRAM["link"], walls=dict(walls, running=False, failed=failed)))
+        text, _ = panel_topbar(_fresh(d), 100.2)[0]
+        self.assertIn("walls failed 112/40", text)
 
     def test_key_mismatch_state_bad_span(self):
         d = dict(DGRAM, link=dict(DGRAM["link"], state="key_mismatch"))
@@ -146,6 +173,13 @@ class TopBarTest(unittest.TestCase):
         self.assertTrue(any(style == "bad" for _, _, style in spans))
         self.assertFalse(any(style == "good" for _, _, style in spans))
         self.assertFalse(any(style == "warn" for _, _, style in spans))
+
+    def test_version_mismatch_state_warn_span(self):
+        d = dict(DGRAM, link=dict(DGRAM["link"], state="version_mismatch"))
+        text, spans = panel_topbar(_fresh(d), 100.2)[0]
+        self.assertIn("VERSION MISMATCH", text)
+        self.assertTrue(any(style == "warn" for _, _, style in spans))
+        self.assertFalse(any(style == "good" for _, _, style in spans))
 
     def test_stale_takeover(self):
         m = _fresh(wall=100.0)

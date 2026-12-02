@@ -17,6 +17,7 @@
 #include "gs_live_view.h"
 #include "gs_snapshot.h"
 #include "mabur/config_params.h"
+#include "mabur/rc_proto.h"
 #include "menu_model.h"
 #include "menu_tree.h"
 #include "mode_pick.h"
@@ -32,6 +33,7 @@ using maburplay::ChoiceTone;
 using maburplay::clean_air_bars;
 using maburplay::clean_air_level;
 using maburplay::drone_header;
+using maburplay::drone_block_text;
 using maburplay::drone_pill_mark;
 using maburplay::GsLiveView;
 using maburplay::GsSnapshot;
@@ -100,6 +102,12 @@ struct Fx {
   std::function<bool()> refresh_sync_available;
   std::string observe;   // ChannelObserve::state(): "" while the picker is closed
   bool stale = false;    // the sideport's staleness read (MenuTreeDeps::snap_stale)
+  std::string version = "v0.1.0";
+  int file_calls = 0;
+  int drone_calls = 0;
+  std::vector<std::string> online_calls;
+  bool upgrade_busy = false;
+  std::string available;  // gs-upgrade notify's newer version, "" = none
 
   // Fills snap.vtx (creating it linked, list "complete") with one row,
   // updating it in place when `id` is already there.
@@ -136,6 +144,12 @@ struct Fx {
     d.refresh_sync_available = refresh_sync_available;
     d.observe_state = [this] { return observe; };
     d.snap_stale = [this] { return stale; };
+    d.gs_version = version;
+    d.upgrade_file = [this] { ++file_calls; };
+    d.upgrade_online = [this](const std::string& c) { online_calls.push_back(c); };
+    d.upgrade_busy = [this] { return upgrade_busy; };
+    d.upgrade_drone = [this] { ++drone_calls; };
+    d.update_available = [this] { return available; };
     return d;
   }
   std::vector<MenuNode> tree() { return build_menu_tree(deps()); }
@@ -194,7 +208,7 @@ TEST(the_top_level_groups_are_video_link_recording_osd_system) {
     got.push_back(n.label);
   }
   REQUIRE((got ==
-           std::vector<std::string>{"Video", "Link", "Recording", "OSD", "Power & FC", "System"}));
+           std::vector<std::string>{"Video", "Link", "Recording", "OSD", "Power & FC", "Firmware", "System"}));
   // No Calibration group yet.
   for (const MenuNode& n : t[1].children()) CHECK(n.label != "Calibration");
 }
@@ -203,7 +217,7 @@ TEST(top_level_groups_include_power_and_fc) {
   Fx f;
   std::vector<std::string> ids;
   for (const MenuNode& n : f.tree()) ids.push_back(n.id);
-  CHECK((ids == std::vector<std::string>{"video", "link", "rec", "osd", "power", "sys"}));
+  CHECK((ids == std::vector<std::string>{"video", "link", "rec", "osd", "power", "fw", "sys"}));
 }
 
 TEST(rate_fixed_sends_four_steps_with_static_mcs_last) {
@@ -648,6 +662,50 @@ TEST(ldpc_keeps_a_warning_after_ok) {
   for (VtxRow& r : f.snap.vtx->rows)
     if (r.id == "RADIO_LDPC") r.status = "";
   CHECK(f.node("link.ldpc").warn_after_ok().empty());
+}
+
+TEST(tx_power_sets_the_drone_parameter) {
+  Fx f;
+  f.vtx_set("RADIO_PWR_MODE", "none");
+  MenuNode n = f.node("link.txpower");
+  CHECK(n.label == "TX power");
+  CHECK(!n.advanced);
+  const std::vector<Choice> cs = n.choices();
+  CHECK((values(cs) == std::vector<std::string>{"none", "offset"}));
+  CHECK((labels(cs) == std::vector<std::string>{"Default", "Measured"}));
+  CHECK((n.steps("offset") == std::vector<SetStep>{{Owner::kDrone, "RADIO_PWR_MODE", "offset"}}));
+}
+
+TEST(tx_power_asks_before_measured_only) {
+  Fx f;
+  MenuNode n = f.node("link.txpower");
+  CHECK(n.confirm("offset") ==
+        "The drone measures its TX power now: video pauses a few seconds per channel. Do this on "
+        "the ground.");
+  CHECK(n.confirm("none") == "");
+}
+
+TEST(tx_power_warns_while_entries_are_not_measured) {
+  Fx f;
+  CHECK(f.node("link.txpower").warn() == "");
+  f.snap.walls = maburplay::WallsState{};
+  CHECK(f.node("link.txpower").warn() == "");
+  f.snap.walls->failed = {{64, 40, "disturbed"}};
+  MenuNode n = f.node("link.txpower");
+  CHECK(!n.warn().empty());
+  CHECK(n.help().find("64 (40 MHz)") != std::string::npos);
+}
+
+TEST(tx_power_measured_is_not_offered_on_a_card_that_cannot_measure) {
+  Fx f;
+  f.snap.drone_ident = maburplay::DroneIdentSnap{"v0.4.0", "board-x", "RTL8822E"};
+  CHECK(f.node("link.txpower").choices()[1].pickable);
+  f.snap.drone_ident->chip = "RTL8822C";
+  MenuNode n = f.node("link.txpower");
+  const std::vector<Choice> cs = n.choices();
+  CHECK(cs[0].pickable);
+  CHECK(!cs[1].pickable);
+  CHECK(n.help().find("RTL8822C") != std::string::npos);
 }
 
 TEST(fc_osd_on_is_player_then_gs_and_off_is_gs_then_player) {
@@ -1235,6 +1293,7 @@ TEST(the_string_values_pass_maburplays_setter) {
   h.next_start = [](const maburplay::Config&) {};
   h.menu = [](const maburplay::Config&) {};
   h.refresh_sync = [](const maburplay::Config&) {};
+  h.arm_record = [](const maburplay::Config&) {};
   maburplay::PlayerConfigApplier a(d.file, f.cfg, maburplay::BuildCaps{true, false}, h, nullptr);
   auto set = [&](const SetStep& s) {
     std::string why;
@@ -1403,6 +1462,257 @@ TEST(every_step_key_is_a_live_key_of_its_owner) {
     }
   }
   CHECK(checked > 40);
+}
+
+
+TEST(firmware_group_holds_the_gs_update_rows) {
+  Fx f;
+  std::vector<std::string> ids;
+  for (const MenuNode& n : f.node("fw").children()) ids.push_back(n.id);
+  CHECK((ids == std::vector<std::string>{"fw.gs", "fw.drone"}));
+  ids.clear();
+  for (const MenuNode& n : f.node("fw.gs").children()) ids.push_back(n.id);
+  CHECK((ids == std::vector<std::string>{"fw.gs.version", "fw.gs.file", "fw.gs.online"}));
+  ids.clear();
+  for (const MenuNode& n : f.node("sys").children()) ids.push_back(n.id);
+  CHECK((ids == std::vector<std::string>{"sys.adv", "sys.size", "sys.debug"}));
+  CHECK(f.node("fw.gs").group_value() == "v0.1.0");
+}
+
+TEST(gs_version_reads_the_version_or_unknown) {
+  Fx f;
+  CHECK(f.node("fw.gs.version").value_text() == "v0.1.0");
+  f.version = "";
+  CHECK(f.node("fw.gs.version").value_text() == "unknown");
+  // Player-side rows are never dashed before maburgs' first get.
+  f.gs = GsLiveView{};
+  CHECK(f.node("fw.gs.version").value_text() == "unknown");
+}
+
+TEST(update_from_file_calls_the_dep_and_sends_nothing) {
+  Fx f;
+  const MenuNode n = f.node("fw.gs.file");
+  CHECK(n.action().empty());
+  CHECK(f.file_calls == 1);
+  CHECK(!n.value_text || n.value_text().empty());
+  f.upgrade_busy = true;
+  CHECK(f.node("fw.gs.file").value_text() == "Checking…");
+}
+
+TEST(update_online_children_call_the_dep_stable_first) {
+  Fx f;
+  const MenuNode g = f.node("fw.gs.online");
+  REQUIRE(g.kind == NodeKind::kGroup);
+  const auto kids = g.children();
+  REQUIRE(kids.size() == 2);
+  CHECK(kids[0].id == "fw.gs.stable");
+  CHECK(kids[1].id == "fw.gs.snapshot");
+  CHECK(kids[0].action().empty());
+  CHECK(kids[1].action().empty());
+  CHECK((f.online_calls == std::vector<std::string>{"stable", "snapshot"}));
+}
+
+TEST(update_online_children_read_checking_while_busy) {
+  Fx f;
+  CHECK(f.node("fw.gs.stable").value_text() == "releases");
+  CHECK(f.node("fw.gs.snapshot").value_text().empty());
+  f.upgrade_busy = true;
+  CHECK(f.node("fw.gs.stable").value_text() == "Checking…");
+  CHECK(f.node("fw.gs.snapshot").value_text() == "Checking…");
+  CHECK(f.node("fw.gs.snapshot").warn() == "latest master build, untested");
+}
+
+TEST(update_rows_survive_null_deps) {
+  Fx f;
+  MenuTreeDeps d = f.deps();
+  d.upgrade_file = nullptr;
+  d.upgrade_online = nullptr;
+  d.upgrade_busy = nullptr;
+  const auto t = build_menu_tree(d);
+  const auto rows = f.find(t, "fw.gs")->children();
+  CHECK(rows[1].action().empty());
+  CHECK(rows[1].value_text().empty());
+  for (const MenuNode& k : rows[2].children()) {
+    CHECK(k.action().empty());
+    CHECK(k.value_text() != "Checking…");
+  }
+}
+
+// A null warn and an empty one both draw nothing.
+std::string warn_of(const MenuNode& n) { return n.warn ? n.warn() : std::string(); }
+
+// --- Firmware > Drone ---------------------------------------------------
+
+static void set_ident(GsSnapshot* s, const char* chip = "8812eu") {
+  s->drone_ident = maburplay::DroneIdentSnap{"v0.4.0", "board-x", chip};
+}
+
+TEST(fw_drone_rows_read_ident) {
+  Fx f;
+  set_ident(&f.snap);
+  CHECK(f.node("fw.drone").group_value() == "v0.4.0");
+  CHECK(f.node("fw.drone.version").value_text() == "v0.4.0  board-x · 8812eu");
+  set_ident(&f.snap, "");
+  CHECK(f.node("fw.drone.version").value_text() == "v0.4.0  board-x");
+  f.upgrade_busy = true;
+  CHECK(f.node("fw.drone.online").value_text() == "Checking…");
+  f.upgrade_busy = false;
+  f.node("fw.drone.online").action();
+  CHECK(f.drone_calls == 1);
+}
+
+TEST(fw_drone_dash_without_ident) {
+  Fx f;
+  CHECK(f.node("fw.drone").group_value() == "—");
+  CHECK(f.node("fw.drone.version").value_text() == "—");
+}
+
+TEST(fw_marks_needs_update_in_mismatch) {
+  Fx f;
+  f.snap.version_mismatch = true;
+  f.snap.drone_rc_version = mabur::rc::RC_VERSION - 1;
+  CHECK(warn_of(f.node("fw")) == "update");
+  CHECK(warn_of(f.node("fw.drone")) == "needs update");
+  f.stale = true;
+  CHECK(warn_of(f.node("fw")).empty());
+}
+
+TEST(fw_drone_no_mark_when_drone_newer) {
+  Fx f;
+  f.snap.version_mismatch = true;
+  f.snap.drone_rc_version = mabur::rc::RC_VERSION + 1;
+  CHECK(warn_of(f.node("fw")).empty());
+  CHECK(warn_of(f.node("fw.drone")).empty());
+}
+
+TEST(drone_block_text_mismatch_without_ident) {
+  GsSnapshot s;
+  s.version_mismatch = true;
+  CHECK(drone_block_text(&s, false) == "Drone can't be updated over the air — flash the full image");
+  CHECK(drone_block_text(&s, true) == "No drone found");
+  GsSnapshot none;
+  CHECK(drone_block_text(&none, false) == "No drone found");
+}
+
+TEST(drone_block_text_stale_is_no_drone) {
+  GsSnapshot s;
+  set_ident(&s);
+  CHECK(drone_block_text(&s, true) == "No drone found");
+  CHECK(drone_block_text(nullptr, false) == "No drone found");
+}
+
+TEST(drone_block_text_empty_with_ident) {
+  GsSnapshot s;
+  set_ident(&s);
+  CHECK(drone_block_text(&s, false).empty());
+}
+
+
+TEST(firmware_unmarked_without_an_update) {
+  Fx f;
+  CHECK(warn_of(f.node("fw")).empty());
+  CHECK(warn_of(f.node("fw.gs")).empty());
+  CHECK(f.node("fw.gs").group_value() == "v0.1.0");
+  CHECK(f.node("fw.gs.stable").value_text() == "releases");
+  CHECK(warn_of(f.node("fw.gs.stable")).empty());
+  CHECK(warn_of(f.node("fw.gs.snapshot")) == "latest master build, untested");
+}
+
+TEST(firmware_marks_a_stable_update) {
+  Fx f;
+  f.available = "v0.1.2";
+  CHECK(warn_of(f.node("fw")) == "update");
+  CHECK(warn_of(f.node("fw.gs")) == "update");
+  CHECK(f.node("fw.gs").group_value() == "v0.1.0 → v0.1.2");
+  CHECK(f.node("fw.gs.stable").value_text() == "v0.1.2");
+  CHECK(warn_of(f.node("fw.gs.stable")) == "update");
+  CHECK(f.node("fw.gs.snapshot").value_text().empty());
+  CHECK(warn_of(f.node("fw.gs.snapshot")) == "latest master build, untested");
+}
+
+TEST(firmware_marks_a_snapshot_update) {
+  Fx f;
+  f.version = "snapshot-abcd1234";
+  f.available = "snapshot-ffff0000";
+  CHECK(f.node("fw.gs.snapshot").value_text() == "snapshot-ffff0000");
+  CHECK(warn_of(f.node("fw.gs.snapshot")) == "update");
+  CHECK(f.node("fw.gs.stable").value_text() == "releases");
+  CHECK(warn_of(f.node("fw.gs.stable")).empty());
+}
+
+TEST(firmware_mark_survives_null_dep) {
+  Fx f;
+  MenuTreeDeps d = f.deps();
+  d.update_available = nullptr;
+  const auto t = build_menu_tree(d);
+  CHECK(warn_of(*f.find(t, "fw")).empty());
+  CHECK(f.find(t, "fw.gs")->group_value() == "v0.1.0");
+  CHECK(f.find(t, "fw.gs.stable")->value_text() == "releases");
+}
+
+TEST(checking_wins_over_the_mark) {
+  Fx f;
+  f.available = "v0.1.2";
+  f.upgrade_busy = true;
+  CHECK(f.node("fw.gs.stable").value_text() == "Checking…");
+}
+
+
+// Record on arm: an On/Off row and its stop delay, which shows only while
+// the feature is on. Both act at once, so neither says "at next recording".
+TEST(record_on_arm_rows) {
+  Fx f;
+  f.cfg.dvr.record_on_arm = false;
+  MenuNode arm = f.node("rec.arm");
+  CHECK(arm.current() == "false");
+  CHECK((arm.steps("true") == std::vector<SetStep>{{Owner::kPlayer, "dvr.record_on_arm", "true"}}));
+  f.rec = true;
+  CHECK(f.node("rec.arm").saved_text == nullptr);
+  CHECK(!vis(f.node("rec.arm.stop")));
+  f.cfg.dvr.record_on_arm = true;
+  CHECK(f.node("rec.arm").current() == "true");
+  MenuNode stop = f.node("rec.arm.stop");
+  CHECK(vis(stop));
+  CHECK(stop.saved_text == nullptr);
+  const auto cs = stop.choices();
+  REQUIRE(cs.size() == 4);
+  CHECK(cs[0].value == "0" && cs[0].label == "At once");
+  CHECK(cs[1].value == "5" && cs[1].label == "5 s");
+  CHECK(cs[2].value == "10" && cs[2].label == "10 s");
+  CHECK(cs[3].value == "30" && cs[3].label == "30 s");
+  CHECK((stop.steps("10") == std::vector<SetStep>{{Owner::kPlayer, "dvr.disarm_stop_s", "10"}}));
+  f.cfg.dvr.disarm_stop_s = 5;
+  CHECK(f.node("rec.arm.stop").current() == "5");
+  // A hand-edited value off the list is shown first, so the row never
+  // reads as a choice the file does not hold.
+  f.cfg.dvr.disarm_stop_s = 7;
+  const auto off = f.node("rec.arm.stop").choices();
+  REQUIRE(off.size() == 5);
+  CHECK(off[0].value == "7" && off[0].label == "7 s");
+}
+
+// The feature on with a live link but no arm state from the drone (an
+// older drone build, msp.enable off, a TX-only FC UART) would record
+// nothing: the row says so.
+TEST(record_on_arm_warns_without_arm_state) {
+  Fx f;
+  f.cfg.dvr.record_on_arm = true;
+  f.snap.drone_tlm_age_ms = 100;
+  REQUIRE(f.node("rec.arm").warn != nullptr);
+  CHECK(f.node("rec.arm").warn() == "No arm state from drone");
+  f.snap.armed = false;
+  CHECK(f.node("rec.arm").warn().empty());
+  f.snap.armed.reset();
+  f.stale = true;
+  CHECK(f.node("rec.arm").warn().empty());
+  f.stale = false;
+  f.snap.drone_tlm_age_ms = 5000;
+  CHECK(f.node("rec.arm").warn().empty());
+  f.snap.drone_tlm_age_ms.reset();
+  CHECK(f.node("rec.arm").warn().empty());
+  f.snap.drone_tlm_age_ms = 100;
+  f.cfg.dvr.record_on_arm = false;
+  CHECK(f.node("rec.arm").warn().empty());
 }
 
 MTEST_MAIN

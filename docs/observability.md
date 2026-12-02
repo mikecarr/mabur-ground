@@ -29,7 +29,7 @@ player's GS OSD (:8302), `tools/flightreport.py` (over `flight.jsonl`).
 
 ### `link` — op point, ladder, loss
 
-- `channel`, `state` (`session` | `beaconing` | `key_mismatch`), `key_fp`,
+- `channel`, `state` (`session` | `beaconing` | `key_mismatch` | `version_mismatch`), `drone_rc_version` (the drone's RC version while `version_mismatch`, `null` in every other state), `drone_ident` (`{version, board, chip}` from the drone's IDENT answer, asked for at every session; `null` until one arrives), `key_fp`,
   `tx_card` — pairing is [`docs/link-pairing.md`](https://github.com/gilankpam/mabur/blob/master/docs/link-pairing.md).
 - `width` — the live receiver width in MHz (20 or 40), `ChannelCore`'s own
   `width_mhz()`: what the link ladder (any 40 MHz rung) or the static pin
@@ -203,17 +203,21 @@ line in the LADDER panel. Design: [`docs/fec-nack.md`](https://github.com/gilank
 
 ### `link.mav` — MAVLink tunnel
 
-`link.mav{tx, rx, reject, peer}`: the GS's `MavTunnel` and its UDP endpoint,
+`link.mav{tx, rx, reject, drop_not_update, peer}`: the GS's `MavTunnel` and its UDP endpoint,
 counters cumulative since the daemon started; present only while
-`[mavlink] enable`. `tx` counts T_MAV frames sent to the drone, `rx` T_MAV
+`[mavlink] enable`. `tx` counts T_MAV frames sent to the drone, `rx` T_MAV_UP
 frames received from it (each once: the second card's copy of a frame is
-not counted), `reject` the MAVLink packets the tunnel refused in either
+not counted; only a T_MAV_UP verifying under the live or the cal run's pair counts), `reject` the MAVLink packets the tunnel refused in either
 direction (outbound while unlinked; a bad CRC, MAVLink 1 or a partial; an
-outbound packet larger than a frame's payload; a drone T_MAV frame that
+outbound packet larger than a frame's payload; a drone T_MAV_UP frame that
 fails to parse) -- the sum of `MavTunnelStats` `drop_unlinked +
-drop_bad_packet + drop_oversize`. The second card's copies (`rx_dup`) and
-the GS's own tagged T_MAV heard by its other card (`rx_uplink_heard`) are
-neither `rx` nor `reject` and are not exported. `peer` is true
+drop_bad_packet + drop_oversize`. The second card's copies and replays
+(`rx_dup`, a 64-wide anti-replay window per pair), unverified uplinks
+(`drop_auth`) and the GS's own T_MAV heard by its other card
+(`rx_uplink_heard`) are neither `rx` nor `reject` and are not exported. `drop_not_update` counts the
+packets dropped because the session is update-only (the drone is at another
+RC_VERSION, the tunnel runs under the update pair): only update-lane
+packets go up there, and it is not part of `reject`. `peer` is true
 once a UDP client has sent the endpoint a datagram. maburtop draws a
 `mav <tx>/<rx>` cell (`mav off` without the key) on the top bar beside
 `key`. Calibration's cal-lane frames are not in `tx`. Design:
@@ -223,14 +227,77 @@ once a UDP client has sent the endpoint a datagram. maburtop draws a
 
 `link.cal{state, sweep, kind, bw, cell}`: a `maburcal` run's progress
 (`CalSession`, via `cal_sideport()` in `gs/src/cal_wiring.h`), present only
-while the run owns the air — `await_ack` through `verify`; absent while
+while the run owns the air — `await_ack` through `apply`; absent while
 the channel pick runs and after `done`/`failed`. `state` is the name
 `maburcal status` prints; `sweep` is `"k/n"` (1-based, of the run's sweep
-list); `kind` is `power`, `capacity` or `verify`; `bw` 20 or 40; `cell` is
-`"i/n"`, the cell of the latest frame tallied in the running sweep or
-verify pass. maburtop draws `CAL <kind><bw> <i>/<n>` (e.g. `CAL power40
-312/840`, warn colour) on the top bar after the `mav` cell and in the
-compact header. Design: [`docs/calibration.md`](https://github.com/gilankpam/mabur/blob/master/docs/calibration.md).
+list); `kind` is `wall` or `capacity`; `bw` 20 or 40; `cell` is `"i/n"`:
+for a capacity sweep the rate of the latest frame tallied, out of the
+sweep's rates, for a wall sweep the whole seconds since the drone's ack,
+out of its 30 s deadline. maburtop draws `CAL <kind><bw> <i>/<n>` for a
+capacity sweep (e.g. `CAL capacity40 3/8`) and `CAL <kind><bw> <i>s` for a
+wall sweep (e.g. `CAL wall20 7s`), warn colour, on the top bar after the
+`mav` cell and in the compact header. Design: [`docs/calibration.md`](https://github.com/gilankpam/mabur/blob/master/docs/calibration.md).
+
+Where the GS is silent during a run (bench notes): a wall sweep whose acks
+are all lost is not silent for its 3 s ack wait -- SweepCmd repeats keep
+going -- and goes quiet only at the timeout, for the rest of the drone's
+30 s measurement window. A SWEEP that never reached the drone silences the
+GS for that whole window (about 31 s) before the run fails with "no ack and
+no wall report". An operator abort that the drone misses (all three copies) leaves it
+finishing the measurement and repeating its DONE for up to 15 s before it
+restores video; the GS answers each such DONE with another round of Aborts.
+A measurement that finished before an Abort was heard has already stored its
+walls, so the drone's cache can then hold that run's result rather than the
+pre-run table, unlike the "cache is as it was" in the drone's calibration
+page.
+
+### `link.walls` — automatic wall run
+
+`link.walls{running, run, k, n, ch, bw, measuring, needed, held, measured,
+failed}`: maburgs' automatic wall run (`AutoWalls` in `gs/src/auto_walls.h`,
+via `walls_sideport()` in `gs/src/cal_wiring.h`), absent until the first
+run starts and then present for the rest of the process, every key always
+there. The run is the one maburgs starts itself while the linked drone's
+`RADIO_PWR_MODE` reads `offset`; a `maburcal` run is not one and shows only
+in `link.cal`. Design: the automatic run in
+[`docs/calibration.md`](https://github.com/gilankpam/mabur/blob/master/docs/calibration.md).
+
+- `running` — a run is in progress.
+- `run` — runs ended so far, plus one while one runs: the number of the run
+  `running` describes, or of the last one when it is false.
+- `k`, `n` — while running, the entry being asked, 1-based, out of the
+  run's entries; 0 otherwise.
+- `ch`, `bw` — while running, that entry's channel and width; 0 otherwise.
+- `measuring` — while running, the drone accepted the entry and is
+  measuring it (the session is in `sweep` or `await_done`); false while the
+  command waits for its ack, and when not running.
+- `needed` — the last ended run's entries; 0 before one has ended.
+- `held` — of those, the ones the drone already held (answered held, not
+  measured again).
+- `measured` — of those, the ones the drone measured.
+- `failed` — the rest, `[{ch, bw, why}]`: `why` is the drone's refusal or
+  wall result (`disturbed`, `unparked`, `unsupported`, ...) or the run's
+  failure reason; empty when none failed, and for a run `RADIO_PWR_MODE`
+  set to `none` stopped (the operator's stop, not a failure). The drone
+  hears nothing while it measures, so the entry it was measuring when a run
+  failed or was aborted may still finish: its Ok report, if it arrives
+  before another run starts, moves that entry from `failed` to `measured`.
+
+maburtop draws `walls <k>/<n> ch<ch>/<bw>` while a run is in progress (e.g.
+`walls 6/8 ch64/40`), then `walls ok` or `walls failed <ch>/<bw>,...` for the
+last ended run, after the `CAL` cell on the top bar and in the compact
+header. maburgs logs `maburgs: CAL auto: asking the drone for <n> walls` when
+a run starts, `maburgs: CAL auto: start refused: <why>` once per distinct
+reason while a start is refused, and `maburgs: CAL auto: ended needed=<n>
+held=<n> measured=<n>` plus ` failed=<ch>/<bw> (<why>)` per failed entry
+when it ends, then `maburgs: CAL auto: <ch>/<bw> measured after the stop`
+for a failed entry the drone's late report moves to `measured`; `maburgs: CAL auto: stopped: TX power set to Default` when
+`RADIO_PWR_MODE` reads `none` during a run (which ends at once, with no
+failed entry), and `maburgs: CAL auto: link lost before the run could
+start; toggle TX power or restart maburgs to measure` once when a link
+drop dismisses a run that was waiting, from a session video flowed in, of
+a drone that could have run it
+([`docs/calibration.md`](https://github.com/gilankpam/mabur/blob/master/docs/calibration.md)).
 
 ### `link.vtx` — the drone's parameters
 
@@ -368,6 +435,11 @@ fields once per `drone.tlm_seq` (`flightreport.py` does).
   ([`docs/link-adaptation.md`](https://github.com/gilankpam/mabur/blob/master/docs/link-adaptation.md), "Low-power (disarmed) mode"). maburtop shows
   `LP` on the summary SYS row and on the DRONE panel's SoC line; the compact
   OSD tints its fps cell caution while set and the sideport is fresh.
+- `armed` (flags bit2 known + bit5 armed) — the FC's arm state from
+  `MSP_STATUS`, polled whenever the drone's `msp.enable` is on: `true` /
+  `false`, or `null` while the drone has no reply fresher than 1.5 s, so
+  "disarmed" and "no FC data" stay apart. The player's `dvr.record_on_arm`
+  records on it.
 - `auth_reject` (flags bit1) — control-frame auth rejections this period,
   [`docs/link-pairing.md`](https://github.com/gilankpam/mabur/blob/master/docs/link-pairing.md).
 - `rec = {state, err}` — the VTX onboard SD recorder ([`docs/vtx-recorder.md`](https://github.com/gilankpam/mabur/blob/master/docs/vtx-recorder.md)).
@@ -725,11 +797,15 @@ counters `flushes= recstarts=`; reglog 2 rows end at `ioctl=` and carry
 the phase-lock fields `lock= lerr= loff= lctr=` ([mabur docs/phase-lock.md](https://github.com/gilankpam/mabur/blob/master/docs/phase-lock.md));
 reglog 1 rows end at `lslot=` before `present=`.
 
-### `cal.log` (`callog 5`)
+### `cal.log` (`callog 6`)
 
 The calibration record (`gs/src/cal_log.h`): per run an `R` line, then per
-sweep an `S` line scoping the power cells (`C`), walls (`W`), capacity
-points (`P`), apply outcomes (`A`) and verify cells (`V`) to its width. It
+sweep the drone accepted an `S` line (`S <seq> <wall|capacity> <bw>
+<param>`, param the measured channel or the dwell in ms) scoping the
+capacity points (`P`) below it to its width; a `W <bw> <ch> <anchor>
+<floor_evm_x10> <w0>..<w7>` line per finished wall sweep, as the drone
+reported it; an `X <seq> <token> <reason>` line per sweep the drone could
+not run (`X 0 power20 unsupported`); and an `A` line per apply. It
 writes regardless of `debug_log.enable` — a calibration run is a bounded
 trace on a deliberate operator action, not continuous flight logging —
 into the session directory, or `<debug_log.dir>/cal` with logging off.
@@ -978,7 +1054,7 @@ against it, not against the housekeeping loop that prints the line.
 maburplay draws it from the SAME datagram `maburtop` reads (`osd.gs.port`
 = one of maburgs' `[[stats.out]]` ports), so the screen and the recorder
 cannot disagree — if the OSD shows something surprising, the answer is in
-`flight.jsonl`. Config is `[osd.gs]` in `/etc/maburplay.toml` (`enable`,
+`flight.jsonl`. Config is `[osd.gs]` in `maburplay.toml` (`enable`,
 code default false, bundle true; `stale_ms` dims every link-derived field
 after silence; fps/jitter/bitrate/REC are player-measured and never dim).
 There is one layout, the compact bar — two rows along the bottom edge,
@@ -995,7 +1071,7 @@ with the REC indicator alone in the top-right corner
 
 | icon | item | source |
 |---|---|---|
-| wifi | channel the RECEIVER is tuned to, `(a)` auto-selected / `(h)` hopped suffix; `KEY?` replaces the item on a link-key mismatch | `link.channel` |
+| wifi | channel the RECEIVER is tuned to, `(a)` auto-selected / `(h)` hopped suffix; `KEY?` replaces the item on a link-key mismatch, `UPD?` (below it) when the drone speaks another RC version; neither shows on a stale snapshot | `link.channel` |
 | tune-vertical | MCS / channel width (MHz) | `link.ctl.rung` (else `link.op`) |
 | chart-donut | airtime % | `link.air_pct` |
 | signal | RSSI per GS card, dBm | `cards[]` |
@@ -1079,7 +1155,7 @@ actually hit (`osd_compose.cpp`).
 ### Record button (GPIO)
 
 `maburplay` toggles the DVR from a button on the GS header: `[input.rec]`
-in `/etc/maburplay.toml` (`pin` is the header pin number, required,
+in `maburplay.toml` (`pin` is the header pin number, required,
 resolved at startup by matching the kernel's line names — the Radxa ZERO 3
 names its header `PIN_7`…`PIN_40` across gpiochip1/3/4;
 `active_low`/`bias` default to a button between the pin and GND with the
@@ -1143,9 +1219,15 @@ Files are `record-NNNN.mp4` under `dvr.dir`, indexed one past the highest
 timestamp, since the GS RTC is wrong at boot — so the index climbs across
 boots and never overwrites an earlier flight; files not matching the
 pattern are ignored. `dvr.autostart` picks whether the player boots
-recording or armed. There is no config kill switch and no `--no-dvr` flag:
-`autostart = false` with no button is a player that never records, so give
-a `--decode-only` measurement run a config with `autostart = false` —
+recording or armed. `dvr.record_on_arm` (default false) additionally
+starts a recording when sideport `drone.armed` turns true and stops it
+`dvr.disarm_stop_s` (default 5, 0 = at once) after it turns false; an
+unknown or stale arm state never starts or stops anything, the record
+button keeps working, and each press drops a pending disarm stop. It logs
+`rec: arm START` / `rec: disarm STOP`. There is no config kill switch and no `--no-dvr` flag:
+`autostart = false` and `record_on_arm = false` with no button is a player
+that never records, so give a `--decode-only` measurement run a config with
+both off —
 otherwise the decode gate writes a raw file and charges SD-card I/O to the
 fps number. Startup logs the resolved mapping and every toggle logs
 START/STOP; the OSD REC field is the live indicator. GPIO failures (pin not
@@ -1280,10 +1362,11 @@ all.
   characterization; they are not monitoring tools. The drone radio RX can
   wedge after a linkbench run — restart maburd.
 - **TX-power walls and air capacity → `maburcal`** (`gs/bundle/maburcal`,
-  [`docs/calibration.md`](https://github.com/gilankpam/mabur/blob/master/docs/calibration.md)). `maburcal start` measures a unit's per-rate PA
-  compression walls and delivered air efficiency at each width the GS
-  flies and writes them to the drone; `maburcal report <cal.log>`
-  re-renders a saved run offline.
+  [`docs/calibration.md`](https://github.com/gilankpam/mabur/blob/master/docs/calibration.md)). `maburcal start` has the drone measure its own
+  per-rate TX walls on the link's channel (or a named one, `power20@112`)
+  and measures delivered air efficiency at each width the GS flies,
+  writing it to the drone; `maburcal report <cal.log>` re-renders a saved
+  run offline.
 
 ## maburd debug endpoint
 
@@ -1379,7 +1462,7 @@ hook and is not counted), and gains
 on the ticks where any of those moved since the last time they were
 printed; the values are cumulative since start. `rx` counts verified
 T_MAV frames and the MAVLink 2 packets parsed out of them, `tx` the
-uplink T_MAV frames and the packets they carried (replies and the 1 Hz
+uplink T_MAV_UP frames and the packets they carried (replies and the 1 Hz
 HEARTBEAT, sent only while a session is published, plus the calibration
 replies, sent whatever the session state), `drop` the frames
 that failed to parse plus the packets the component dropped (another

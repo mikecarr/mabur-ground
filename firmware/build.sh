@@ -16,7 +16,8 @@
 #   MABUR_DIR         mabur checkout to build against (default: the
 #                     third_party/mabur pin; ../mabur for a change that spans
 #                     both repos)
-#   DEVOURER_VERSION  devourer commit (default: devourer master at make time)
+#   DEVOURER_VERSION  devourer commit (default: the one the mabur being built
+#                     pins as its third_party/devourer)
 #   VERSION           image version for os-release (default: the exact tag,
 #                     else the short sha, with -dirty for local changes)
 set -eo pipefail
@@ -42,6 +43,13 @@ MABUR_SRC="${MABUR_DIR:-$TREE/third_party/mabur}"
     die "no mabur checkout at $MABUR_SRC: run \`git submodule update --init third_party/mabur\` (or set MABUR_DIR)"
 MABUR_SRC=$(cd "$MABUR_SRC" && pwd)
 
+# devourer follows mabur: the gitlink in mabur's tree, no submodule checkout.
+if [ -z "$DEVOURER_VERSION" ]; then
+    DEVOURER_VERSION=$(git -C "$MABUR_SRC" rev-parse HEAD:third_party/devourer) ||
+        die "cannot read the devourer pin of $MABUR_SRC"
+fi
+export DEVOURER_VERSION
+
 if [ -z "$VERSION" ]; then
     VERSION=$(git -C "$TREE" describe --tags --exact-match 2>/dev/null ||
               git -C "$TREE" rev-parse --short HEAD)
@@ -65,7 +73,7 @@ O="$FW/output/$BOARD"
 mkdir -p "$O"
 
 # The defconfig's file name must stay <board>_defconfig: post-build-script.sh
-# derives BUILD_CONFIG (and the sysupgrade asset name) from it.
+# derives BUILD_CONFIG (and the upgrade package name) from it.
 DEFCONFIG="$O/${BOARD}_defconfig"
 if [ -f "$FW/configs/${BOARD}_defconfig" ]; then
     cp "$FW/configs/${BOARD}_defconfig" "$DEFCONFIG"
